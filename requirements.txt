@@ -1,0 +1,17 @@
+# Kurulum sirasi:
+# Once donanima uygun PyTorch + torchvision kurun:
+#   CUDA 12.8: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+#   CUDA 12.4: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+#   CPU:       pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+# Ardindan asagidaki bagimliliklari yukleyin:
+#   pip install -r requirements.txt
+#
+# Not: scripts\setup_deps.ps1 bu adimlarin tamamini otomatik olarak yurutur.
+
+numpy>=1.26.4,<2.0.0
+opencv-python>=4.10.0
+pillow>=10.0.0
+mss>=9.0.0
+psutil>=6.0.0
+easyocr>=1.7.1
+ultralytics>=8.3.0
