@@ -115,6 +115,43 @@ def _in_hsv_range(
 
 _NAMEPLATE_DARK_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
 _NAMEPLATE_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (14, 3))
+_PLAYER_LEVEL_DILATE_KERNEL = cv2.getStructuringElement(cv2.MORPH_RECT, (10, 3))
+
+
+def _find_player_nameplates(hsv: np.ndarray, exclusions: Sequence[Box]) -> list[Box]:
+    green = cv2.inRange(hsv, (54, 150, 185), (66, 255, 255))
+    _apply_exclusions_to_mask(green, exclusions)
+    if not cv2.countNonZero(green):
+        return []
+    dark = cv2.dilate((hsv[:, :, 2] < 75).astype(np.uint8), _NAMEPLATE_DARK_KERNEL)
+    seed = cv2.bitwise_and(green, green, mask=dark)
+    groups = cv2.dilate(seed, _PLAYER_LEVEL_DILATE_KERNEL)
+    contours, _ = cv2.findContours(groups, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    plates = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        strokes = seed[y:y + h, x:x + w] > 0
+        rows, cols = np.nonzero(strokes)
+        if rows.size < 16:
+            continue
+        left, top = x + int(cols.min()), y + int(rows.min())
+        right, bottom = x + int(cols.max()) + 1, y + int(rows.max()) + 1
+        if not (16 <= right - left <= 75 and 6 <= bottom - top <= 15):
+            continue
+        if np.count_nonzero(strokes[:, 1:] != strokes[:, :-1], axis=1).max() < 4:
+            continue
+        nearby = hsv[max(0, top - 3):bottom + 3, right + 2:right + 160]
+        outline = dark[max(0, top - 3):bottom + 3, right + 2:right + 160]
+        if nearby.shape[1] < 2:
+            continue
+        white = (nearby[:, :, 1] <= 65) & (nearby[:, :, 2] >= 195) & (outline > 0)
+        if np.count_nonzero(white) < 18 or np.count_nonzero(white[:, 1:] != white[:, :-1], axis=1).max() < 4:
+            continue
+        last_white = int(np.nonzero(white)[1].max())
+        plate = (left, top, right + 3 + last_white, bottom)
+        if not any(_boxes_overlap(plate, exclusion) for exclusion in exclusions):
+            plates.append(plate)
+    return plates
 
 
 def find_nameplate_candidates(
@@ -918,6 +955,25 @@ class HybridMetinDetector:
 
         # 4. Merge overlapping detections (IoU >= 0.45)
         merged = self._merge_detections(candidates)
+
+        if any(det.accepted and (self.farm_mode == "metin" or "metin" in det.label.casefold()) for det in merged):
+            players = _find_player_nameplates(frame_hsv, [*exclusions, *([pbox] if pbox else [])])
+            # shortcut: close player nameplates imply contested stones, until attack ownership is visible.
+            margin_x = round(width * 0.03)
+            above = round(height * 0.12)
+            below = round(height * 0.035)
+            merged = [
+                replace(det, accepted=False, reject_reason="nearby_player")
+                if det.accepted
+                and (self.farm_mode == "metin" or "metin" in det.label.casefold())
+                and any(
+                    x1 - margin_x <= det.click_point[0] <= x2 + margin_x
+                    and y1 - below <= det.click_point[1] <= y2 + above
+                    for x1, y1, x2, y2 in players
+                )
+                else det
+                for det in merged
+            ]
 
         # 4b. Reject accepted targets whose final click point hits UI exclusions or leaves safe playfield
         merged = [
