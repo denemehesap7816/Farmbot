@@ -490,7 +490,7 @@ class FarmbotGUI:
         )
         self.btn_start_test.pack(side="left", padx=3)
         self.btn_start_run = ttk.Button(
-            controls, text="Başlat / Durdur (Ctrl+F10)", style="Start.TButton", command=self._toggle_run_mode
+            controls, text="Başlat / Durdur (F7)", style="Start.TButton", command=self._toggle_run_mode
         )
         self.btn_start_run.pack(side="left", padx=3)
         self.btn_pause = ttk.Button(
@@ -1520,11 +1520,11 @@ class FarmbotGUI:
     def _poll_updates(self) -> None:
         if self._closed:
             return
-        key_state = _default_key_state_raw(vk_code_for_key("f10"))
+        key_state = _default_key_state_raw(vk_code_for_key("F7"))
         down = bool(key_state & 0x8000)
         pressed = not self._run_shortcut_down and bool(key_state & 0x8001)
         self._run_shortcut_down = down
-        if pressed and _default_key_state_raw(0x11) & 0x8000:
+        if pressed:
             self._toggle_run_mode()
         payload: dict[str, Any] | None = None
         with self._payload_lock:

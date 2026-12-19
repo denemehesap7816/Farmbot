@@ -130,7 +130,7 @@ veya PowerShell sarmalayıcısıyla:
 
 | Kısayol | İşlev |
 | :--- | :--- |
-| **`Ctrl+F10`** | Canlı botu **Başlat / Durdur** |
+| **`F7`** | Canlı botu **Başlat / Durdur** |
 | **`F8`** | **Duraklat / Devam** |
 | **`F9`** | **Acil Durdur** (tüm basılı tuşları anında bırakır) |
 
@@ -152,7 +152,7 @@ Arayüz 6 ana sekmeden oluşur:
 
 ### 1. Kontrol & Test Modu
 - **Farm Modu Seçici:** Üst çubuktan **Metin Farmı** veya **Canavar Farmı** seçilebilir.
-- **Kontrol Düğmeleri:** `Test Modu Başlat` (hiçbir saldırı/tıklama yapmadan algılamaları gösterir), `Başlat / Durdur (Ctrl+F10)`, `Duraklat / Devam (F8)`, `Acil Durdur (F9)`, `Anlık PNG Kaydet`.
+- **Kontrol Düğmeleri:** `Test Modu Başlat` (hiçbir saldırı/tıklama yapmadan algılamaları gösterir), `Başlat / Durdur (F7)`, `Duraklat / Devam (F8)`, `Acil Durdur (F9)`, `Anlık PNG Kaydet`.
 - **Otomatik Pelerin Hızlı Anahtarı:** Üst panelden tek tıkla açıp kapatılabilir.
 - **Canlı Önizleme & Kompakt Mod:** Tespit kutuları, hedef durumu ve performans değerleri canlı çizilir. Çalışırken panel kompakt şeride küçülür (`Genişlet` ile geri açılır).
 - **Güvenlik / Olay Günlüğü:** Tespit, duraklatma ve hata kayıtlarını gösterir (`Temizle` düğmesiyle sıfırlanır).
