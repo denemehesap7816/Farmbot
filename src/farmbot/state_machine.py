@@ -14,7 +14,6 @@ from farmbot.vision.hud import HudSnapshot, dismissible_panel
 from farmbot.vision.ocr import fuzzy_matches_metin, match_target_pattern, parse_target_header
 
 _VERIFY_TIMEOUT_SEC = 2.5
-_CLICK_APPROACH_STUCK_SEC = 0.75
 _LOOT_DURATION_SEC = 0.0
 _KILL_HP_THRESHOLD_PCT = 15.0
 _FAST_KILL_HP_THRESHOLD_PCT = 35.0
@@ -1537,7 +1536,7 @@ class FarmbotFSM:
                 point = fresh.click_point if fresh is not None else self._tracked_target_pt
                 if point is not None and not self._is_point_close(point, frame_size):
                     if self.navigator.approach_is_blocked(
-                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                        hud.coords, motion_score, now, clicked_target=True
                     ) is True:
                         return self._escape_blocked_approach(hud, frame_size, now)
                 if fresh is not None and not self._is_point_close(fresh.click_point, frame_size):
@@ -1567,7 +1566,7 @@ class FarmbotFSM:
                     and not self._is_point_close(self._tracked_target_pt, frame_size)
                     and not getattr(self.combat, "is_buff_sequence_active", False)
                     and self.navigator.approach_is_blocked(
-                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                        hud.coords, motion_score, now, clicked_target=True
                     )
                 ):
                     return self._escape_blocked_approach(hud, frame_size, now)
@@ -1794,7 +1793,7 @@ class FarmbotFSM:
                 pt = self._tracked_target_pt
                 if pt is not None and not self._is_point_close(pt, frame_size):
                     approach_blocked = self.navigator.approach_is_blocked(
-                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                        hud.coords, motion_score, now, clicked_target=True
                     )
                     if approach_blocked:
                         return self._escape_blocked_approach(hud, frame_size, now)

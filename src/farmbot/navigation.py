@@ -14,6 +14,10 @@ from farmbot.config import PatrolConfig
 _HEADING_ERR_THRESHOLD_RAD = math.radians(25.0)
 _MIN_MOVE_DELTA = 2.0
 _MIN_WORLD_MOTION = 3.0
+_CLICK_APPROACH_STUCK_SEC = 0.75
+# shortcut: fixed progress thresholds, recalibrate if normal travel is flagged in live play.
+_CLICK_APPROACH_MIN_MOVE_DELTA = 5.0
+_CLICK_APPROACH_MIN_WORLD_MOTION = 4.5
 _RELOCATE_AFTER_SEC = 18.0
 _RELOCATE_SPRINT_SEC = 10.0
 _RELOCATE_TURNS: tuple[tuple[int, float], ...] = (
@@ -846,7 +850,7 @@ class SmartNavigator:
         motion_score: float | None,
         now: float,
         *,
-        max_stuck_sec: float | None = None,
+        clicked_target: bool = False,
     ) -> tuple[bool, float | None]:
         """Track movement from coords and/or visual world motion.
 
@@ -854,8 +858,12 @@ class SmartNavigator:
         """
         heading_update: float | None = None
         stuck_limit = float(self.config.patrol_stuck_sec)
-        if max_stuck_sec is not None:
-            stuck_limit = min(stuck_limit, max_stuck_sec)
+        min_move_delta = _MIN_MOVE_DELTA
+        min_world_motion = _MIN_WORLD_MOTION
+        if clicked_target:
+            stuck_limit = min(stuck_limit, _CLICK_APPROACH_STUCK_SEC)
+            min_move_delta = _CLICK_APPROACH_MIN_MOVE_DELTA
+            min_world_motion = _CLICK_APPROACH_MIN_WORLD_MOTION
         can_reset_stuck = (
             self._escape_clear_until <= 0.0
             or now >= self._escape_clear_until + _ESCAPE_STUCK_RESET_GRACE_SEC
@@ -863,7 +871,7 @@ class SmartNavigator:
         visual_moving = (
             motion_score is not None
             and now >= self._ignore_motion_until
-            and motion_score >= _MIN_WORLD_MOTION
+            and motion_score >= min_world_motion
         )
         if coords is not None:
             px, py = int(coords[0]), int(coords[1])
@@ -874,7 +882,7 @@ class SmartNavigator:
                 return (False, None)
             dx_move = px - self._last_move_coords[0]
             dy_move = py - self._last_move_coords[1]
-            if math.hypot(dx_move, dy_move) >= _MIN_MOVE_DELTA:
+            if math.hypot(dx_move, dy_move) >= min_move_delta:
                 heading_update = math.atan2(dy_move, dx_move)
                 self._last_move_coords = (px, py)
                 self._last_move_at = now
@@ -913,7 +921,7 @@ class SmartNavigator:
 
     def approach_is_blocked(
         self, coords: tuple[int, int] | None, motion_score: float | None, now: float,
-        *, max_stuck_sec: float | None = None,
+        *, clicked_target: bool = False,
     ) -> bool | None:
         """Return None when there is no recent movement evidence."""
         coords = self._filter_coords(coords, now)
@@ -926,7 +934,7 @@ class SmartNavigator:
             return None
         self._last_approach_sample_at = now
         blocked, _ = self._update_motion_and_check_stuck(
-            coords, motion_score, now, max_stuck_sec=max_stuck_sec
+            coords, motion_score, now, clicked_target=clicked_target
         )
         return blocked
 
