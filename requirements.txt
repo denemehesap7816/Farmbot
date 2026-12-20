@@ -9,7 +9,8 @@
 # Not: scripts\setup_deps.ps1 bu adimlarin tamamini otomatik olarak yurutur.
 
 numpy>=1.26.4,<2.0.0
-opencv-python>=4.10.0
+opencv-python>=4.10.0,<4.12
+opencv-python-headless>=4.10.0,<4.12
 pillow>=10.0.0
 mss>=9.0.0
 psutil>=6.0.0

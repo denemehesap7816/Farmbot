@@ -265,7 +265,8 @@ def capture_printwindow_client(hwnd: int, width: int, height: int) -> np.ndarray
 
 
 def _is_blank_frame(img: np.ndarray) -> bool:
-    return img.size == 0 or int(img.max()) <= 2 or float(img.std()) < 0.5
+    sampled = img[::8, ::8]
+    return sampled.size == 0 or int(sampled.max()) <= 2 or float(sampled.std()) < 0.5
 
 
 class FrameCapture:
@@ -282,7 +283,7 @@ class FrameCapture:
         self.window = window
         self.capture_mode = capture_mode
         self.target_fps = float(target_fps)
-        self._min_interval = (1.0 / self.target_fps) if self.target_fps > 0 else 0.0
+        self._last_geometry = None
         self._grabber = _grabber
         self._freeze_detector = FreezeDetector(freeze_sec=freeze_sec)
         self._last_grab_ts: float | None = None
@@ -334,13 +335,18 @@ class FrameCapture:
     def grab(self) -> CapturedFrame | None:
         """Capture one client-area BGR frame, respecting target_fps pacing."""
         now = time.monotonic()
-        if self._last_grab_ts is not None and self._min_interval > 0:
-            remaining = self._min_interval - (now - self._last_grab_ts)
+        fps = self.target_fps
+        if self._last_grab_ts is not None and fps > 0:
+            remaining = 1.0 / fps - (now - self._last_grab_ts)
             if remaining > 0:
                 time.sleep(remaining)
                 now = time.monotonic()
 
+        self._last_grab_ts = now
         geom = self.window.geometry()
+        if geom != self._last_geometry:
+            self.reset_freeze()
+            self._last_geometry = geom
         if geom is None or geom.minimized or geom.width <= 0 or geom.height <= 0:
             self.reset_freeze()
             return None
@@ -363,7 +369,9 @@ class FrameCapture:
         else:
             frame = self._grab_mss(geom)
 
-        if frame is None or (self._grabber is None and _is_blank_frame(frame)):
+        if (frame is None or frame.shape != (geom.height, geom.width, 3)
+                or geom != self.window.geometry()
+                or (self._grabber is None and _is_blank_frame(frame))):
             self.reset_freeze()
             return None
 
@@ -372,8 +380,7 @@ class FrameCapture:
         dhash = compute_dhash(thumb)
         with self._freeze_lock:
             frozen = self._freeze_detector.update(frame, captured_at, dhash=dhash, thumb=thumb)
-        self._last_grab_ts = now
-        return CapturedFrame(image_bgr=frame, ts=captured_at, geometry=geom, dhash=dhash, frozen=frozen)
+        return CapturedFrame(image_bgr=frame, ts=now, geometry=geom, dhash=dhash, frozen=frozen)
 
     def is_frozen(self, ts: float | None = None) -> bool:
         with self._freeze_lock:

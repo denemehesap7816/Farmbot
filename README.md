@@ -25,10 +25,10 @@ Alfa2 Metin2 için yalnızca ekran pikselleri ve Windows klavye/fare (`SendInput
 | :--- | :--- |
 | **İşletim Sistemi** | Windows 10 / 11 (64-bit) — `Win32`, `SendInput`, `WDA_EXCLUDEFROMCAPTURE` ve `Windows.Media.Ocr` yalnızca Windows'ta desteklenir. |
 | **Python** | **Python 3.12 (64-bit)** önerilir (minimum 3.10). Kurulumda **`Add python.exe to PATH`** ve **`tcl/tk and IDLE`** (`tkinter`) seçenekleri mutlaka işaretli olmalıdır. |
-| **Oyun Çözünürlüğü** | Önerilen istemci boyutu **`1920×1032`** (kenar/merkez çapalı ROI sistemi farklı boyutlarda da kalibre edilebilir). |
-| **GPU / CUDA (Opsiyonel)** | NVIDIA ekran kartı ile CUDA hızlandırma desteklenir. Boş VRAM eşikleri: **≥ 1200 MB** tam CUDA (YOLO + EasyOCR GPU), **400–1200 MB** sınırlı CUDA (YOLO GPU, EasyOCR CPU), **< 400 MB veya GPU yok** CPU modu. |
-| **Windows OCR (Opsiyonel)** | Hızlı hedef/isim okuması için Windows ayarlarından **Türkçe dil paketi (OCR)** yüklü olması önerilir; yoksa `EasyOCR` devreye girer. |
-| **Disk / İnternet** | Kurulum için ilk seferde internet bağlantısı gerekir. EasyOCR ilk çalıştırmada (~108 MB) `craft_mlt_25k.pth`, `english_g2.pth` ve `latin_g2.pth` modellerini otomatik olarak `data\.cache\easyocr` klasörüne indirir. |
+| **Oyun Penceresi** | Boyut, konum, monitör ve DPI çalışma sırasında ölçülür. İlk karede otomatik ölçüm yapılır. Farklı oyun içi HUD ölçeklerini **Kalibrasyon** sekmesinden ayarlayın. |
+| **GPU (Opsiyonel)** | NVIDIA için CUDA, desteklenen AMD/Intel/NVIDIA aygıtları için DirectML, GPU hızlandırması kullanılamadığında PyTorch CPU. Seçim, model çıkarımıyla doğrulanır. |
+| **Windows OCR (Opsiyonel)** | Hızlı hedef/isim okuması için Windows ayarlarından **Türkçe dil paketi (OCR)** yüklü olması önerilir; yoksa Windows profilindeki OCR dilleri kullanılır. |
+| **Disk / İnternet** | Paket kurulumu için internet bağlantısı gerekir. İkincil EasyOCR doğrulaması, önceden edinilmiş `craft_mlt_25k.pth` ve `latin_g2.pth` ağırlıklarını `data/ocr_models/` veya eski EasyOCR önbelleğinden okur. |
 
 ### Python Paketleri
 
@@ -73,16 +73,17 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup_deps.ps1
 Kurulum betiği sırasıyla:
 1. Uygun Python sürümünü ve `tkinter` desteğini doğrular.
 2. Proje içinde izole `.venv` sanal ortamını oluşturur ve `pip`'i günceller.
-3. `nvidia-smi` ile NVIDIA GPU varsa CUDA (`cu128`), yoksa CPU PyTorch sürümünü kurar.
-4. `requirements.txt` içindeki tüm çalışma zamanı paketlerini yükler.
+3. NVIDIA sürücüsünün bildirdiği CUDA desteğine göre `cu128` veya `cu124` paketini ve ardından CUDA çalışma testini dener. Diğer aygıtlarda veya otomatik CUDA kurulumu başarısız olursa CPU PyTorch kullanır.
+4. `requirements.txt` paketlerini kurar. Otomatik modda ONNX ve DirectML sağlayıcısını da dener.
 5. `data\config.json` henüz yoksa varsayılan ayarlarla oluşturur (`capture_mode: "mss"`, `yolo_model_path: "models/metin_yolo_best.pt"`). Mevcut `data\config.json` dosyasını **asla ezmez**.
-6. Tüm kritik paketlerin içe aktarıldığını doğrular ve CUDA durumunu ekrana yazar.
+6. Paket, aygıt, sürücü ve model çıkarımı sonuçlarını `--hardware-check` ile gösterir.
 
 #### Kurulum Parametreleri
 
 | Senaryo | Komut |
 | :--- | :--- |
 | **Yalnızca CPU (GPU yok)** | `powershell -ExecutionPolicy Bypass -File .\scripts\setup_deps.ps1 -Mode cpu` |
+| **AMD/Intel/NVIDIA DirectML** | `powershell -ExecutionPolicy Bypass -File .\scripts\setup_deps.ps1 -Mode directml` |
 | **Eski NVIDIA sürücüsü (CUDA 12.4)** | `powershell -ExecutionPolicy Bypass -File .\scripts\setup_deps.ps1 -Mode cuda -CudaIndex https://download.pytorch.org/whl/cu124` |
 | **Farklı Python yolu belirtme** | `powershell -ExecutionPolicy Bypass -File .\scripts\setup_deps.ps1 -PythonExe "C:\Python312\python.exe"` |
 
@@ -106,7 +107,7 @@ Manuel kurulumdan sonra uygulamayı açıp **Savaş & Arama → YOLO Model Yolu*
 
 ### Oyun Penceresi Hazırlığı
 
-1. `Alfa2` oyun penceresini açık ve görünür tutun (simge durumunda olmasın). Önerilen pencere boyutu **`1920×1032`**.
+1. `Alfa2` oyun penceresini açık ve görünür tutun. İlk ölçümde Kalibrasyon sekmesinde can, hedef adı ve mini harita bölgelerini kontrol edin.
 2. **Yetki Eşliği (Önemli):** Oyun istemcisi **Yönetici olarak** çalışıyorsa, Windows UAC kısıtı nedeniyle `Farmbot.cmd`'yi de **Yönetici olarak çalıştırın**; aksi hâlde tıklama ve tuş gönderimi oyuna iletilmez.
 3. İlk denemeyi her zaman **Test Modu** (`dry_run`) ile yapıp hedef kutularını ve OCR okumalarını doğrulayın.
 
@@ -225,7 +226,30 @@ Aşağıdaki klasörler kullanıcıya özeldir, `.gitignore` ile dışlanır ve 
 
 - **Siyah ekran veya yakalama hatası:** Oyun penceresi simge durumunda olmamalı. **Savaş & Arama → Yakalama Modu** ayarını `mss` ↔ `printwindow` arasında değiştirip **Test Modu** ile deneyin.
 - **Tıklama veya tuşlar oyuna gitmiyor:** Oyun Yönetici yetkisiyle çalışıyorsa `Farmbot.cmd`'yi de **Yönetici olarak** başlatın.
-- **`CUDA kullanılamıyor; CPU moduna geçildi`:** NVIDIA sürücüsü eski olabilir veya GPU yoktur. Eski sürücü için `-Mode cuda -CudaIndex https://download.pytorch.org/whl/cu124`, GPU yoksa `-Mode cpu` ile kurulumu yeniden çalıştırın.
+- **GPU backend başarısız:** `--hardware-check` her aday için sağlayıcı veya model hatasını gösterir. DirectML için güncel üretici sürücüsü ve `-Mode directml` ile kurulmuş çalışma ortamı gerekir. CUDA kurulumu için sürücüye uygun `-CudaIndex` kullanın.
 - **`tkinter modulu bulunamadi`:** Python 3.12 kurulumunu değiştirerek **`tcl/tk and IDLE`** bileşenini yükleyin.
-- **OCR Türkçe karakterleri eksik okuyor:** Windows **Ayarlar → Saat ve Dil → Dil ve Bölge** altından Türkçe dil ve OCR paketini kurun; `EasyOCR` yedek motor olarak çalışmaya devam eder.
+- **OCR Türkçe karakterleri eksik okuyor:** Windows **Ayarlar → Saat ve Dil → Dil ve Bölge** altından Türkçe OCR paketini kurun. **Donanım → Uyumluluk Testi** seçilen OCR dilini gösterir.
 - **Çift uygulama uyarısı:** Varsayılan olarak tek örnek kilidi etkindir; gerekirse `--allow-multiple` parametresiyle açılabilir.
+
+## Donanım tanısı ve veri taşıma
+
+```powershell
+.\Farmbot.cmd --hardware-check
+.\Farmbot.cmd --export-learning .\Farmbot-Aktarim
+.\Farmbot.cmd --data-dir .\Farmbot-Aktarim --hardware-check
+```
+
+**Donanım** sekmesinde çıkarım altyapısını ve performans profilini izleyebilirsiniz. Profil
+değişikliği sonraki başlatmada uygulanır. **Uyumluluk Testi** model çıkarımını sentetik
+girişle ölçer. **Yeniden Kalibre Et** geçerli istemci karesini açar ve HUD kutularını
+doğrulamanıza olanak verir.
+
+Aktarım komutunu oturum ve veri inceleme pencereleri kapalıyken çalıştırın. Oluşan klasörü
+yeni bilgisayara kopyalayıp `--data-dir` ile açın. Paket; YOLO ve yerel OCR ağırlıklarını,
+onaylı eğitim sürümlerini, ham örnekleri, rotaları ve SQLite oturum geçmişini içerir.
+Bu bilgisayara ait profil ve kalibrasyon `machine.json` dosyasında kalır.
+
+İsteğe bağlı `--train-dataset KLASÖR --epochs 20` komutu, onaylı bir veri seti sürümünü
+mevcut makinenin kaynaklarıyla eğitir. Sonuçlar `data/training_runs/` altında ayrı bir
+çalıştırmaya yazılır. Profillerin ayrıntıları, önceki davranış ve doğrulama kapsamı için
+[teknik rapora](docs/Donanim-Uyumlulugu.md) bakın.

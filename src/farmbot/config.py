@@ -336,6 +336,7 @@ class AppConfig:
     active_map: str = "map1"
     farm_mode: FarmMode = "metin"
     yolo_model_path: str | None = None
+    lightweight_model_path: str | None = None
     min_target_confidence: float = 0.0
     dataset_harvest_enabled: bool = True
     dataset_min_interval_sec: float = 10.0

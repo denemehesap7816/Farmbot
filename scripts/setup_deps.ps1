@@ -1,8 +1,8 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('auto', 'cuda', 'cpu')]
+    [ValidateSet('auto', 'cuda', 'directml', 'cpu')]
     [string]$Mode = 'auto',
-    [string]$CudaIndex = 'https://download.pytorch.org/whl/cu128',
+    [string]$CudaIndex = '',
     [string]$PythonExe = ''
 )
 
@@ -46,17 +46,34 @@ function Resolve-BasePython {
     throw "Uygun Python kurulumu bulunamadi. Python 3.12 (PATH ve Tcl/Tk secili) kurup tekrar deneyin veya -PythonExe parametresi verin."
 }
 
-function Test-NvidiaGpu {
+function Get-NvidiaCudaIndex {
     $smi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     if (-not $smi) {
-        return $false
+        return $null
     }
     try {
-        $output = & $smi.Source -L 2>$null
-        return ($LASTEXITCODE -eq 0 -and ($output -join "`n").Trim().Length -gt 0)
+        $output = (& $smi.Source 2>$null) -join "`n"
+        if ($LASTEXITCODE -eq 0 -and $output -match 'CUDA Version:\s+(\d+\.\d+)') {
+            $supported = [version]$Matches[1]
+            if ($supported -ge [version]'12.8') { return 'https://download.pytorch.org/whl/cu128' }
+            if ($supported -ge [version]'12.4') { return 'https://download.pytorch.org/whl/cu124' }
+        }
     } catch {
-        return $false
+        Write-Verbose "NVIDIA surucusu sorgulanamadi: $_"
     }
+    return $null
+}
+
+function Install-Torch {
+    param([string]$Index)
+    $build = $Index.TrimEnd('/').Split('/')[-1]
+    $existing = & $venvPython -c "import importlib.metadata as m; print(m.version('torch') if 'torch' in {d.metadata['Name'].lower() for d in m.distributions()} else '')"
+    $installArgs = @('install', 'torch', 'torchvision', '--index-url', $Index)
+    if ($existing -and $existing.Trim() -notlike "*+$build") {
+        $installArgs += '--force-reinstall'
+    }
+    & $venvPython -m pip @installArgs | Out-Host
+    return ($LASTEXITCODE -eq 0)
 }
 
 $root = Split-Path -Parent $PSScriptRoot
@@ -108,33 +125,47 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $selectedMode = $Mode
-if ($selectedMode -eq 'auto') {
-    if (Test-NvidiaGpu) {
-        $selectedMode = 'cuda'
-        Write-Host "NVIDIA GPU algilandi -> CUDA kurulumu secildi."
-    } else {
-        $selectedMode = 'cpu'
-        Write-Host "NVIDIA GPU algilanmadi -> CPU kurulumu secildi."
-    }
+$cpuIndex = 'https://download.pytorch.org/whl/cpu'
+$chosenCudaIndex = $CudaIndex
+if (-not $chosenCudaIndex -and $Mode -in @('auto', 'cuda')) {
+    $chosenCudaIndex = Get-NvidiaCudaIndex
 }
-
-if ($selectedMode -eq 'cuda') {
-    $torchIndex = $CudaIndex
-    Write-Host "PyTorch (CUDA) kuruluyor: $torchIndex"
-} else {
-    $torchIndex = 'https://download.pytorch.org/whl/cpu'
-    Write-Host "PyTorch (CPU) kuruluyor: $torchIndex"
+if ($Mode -eq 'auto') {
+    $selectedMode = if ($chosenCudaIndex) { 'cuda' } else { 'directml' }
 }
-
-& $venvPython -m pip install torch torchvision --index-url $torchIndex
-if ($LASTEXITCODE -ne 0) {
-    throw "PyTorch/torchvision kurulumu basarisiz oldu. Gerekirse '-Mode cpu' veya farkli '-CudaIndex' deneyin."
+if ($selectedMode -eq 'cuda' -and -not $chosenCudaIndex) {
+    throw "CUDA paketi secilemedi. Desteklenen surucu kurun veya -CudaIndex belirtin."
+}
+$torchIndex = if ($selectedMode -eq 'cuda') { $chosenCudaIndex } else { $cpuIndex }
+Write-Host "PyTorch kuruluyor: $torchIndex"
+$torchOk = Install-Torch -Index $torchIndex
+if ($torchOk -and $selectedMode -eq 'cuda') {
+    & $venvPython -c "import torch; print(torch.ones(1, device='cuda').cpu().item())"
+    $torchOk = ($LASTEXITCODE -eq 0)
+}
+if (-not $torchOk -and $Mode -eq 'auto' -and $selectedMode -eq 'cuda') {
+    Write-Warning "CUDA kurulum veya calisma testi basarisiz. CPU PyTorch ve DirectML denenecek."
+    $selectedMode = 'directml'
+    $torchOk = Install-Torch -Index $cpuIndex
+}
+if (-not $torchOk) {
+    throw "PyTorch/torchvision kurulumu veya calisma testi basarisiz."
 }
 
 Write-Host "Uygulama bagimliliklari kuruluyor (requirements.txt)..."
 & $venvPython -m pip install -r $reqFile
 if ($LASTEXITCODE -ne 0) {
     throw "requirements.txt paketleri kurulamadi."
+}
+
+# Auto installs DirectML as a second candidate even when CUDA works.
+if ($selectedMode -eq 'directml' -or $Mode -eq 'auto') {
+    Write-Host "DirectML ve ONNX paketleri kuruluyor..."
+    & $venvPython -m pip install 'onnx>=1.16,<2' 'onnxruntime-directml>=1.20,<2'
+    if ($LASTEXITCODE -ne 0) {
+        if ($Mode -eq 'directml') { throw "DirectML kurulumu basarisiz." }
+        Write-Warning "DirectML kurulumu basarisiz. Mevcut CUDA/CPU calisma ortami kullanilacak."
+    }
 }
 
 $env:PYTHONPATH = Join-Path $root 'src'
@@ -173,26 +204,10 @@ print('Config saved:', store.config_path, 'model:', cfg.yolo_model_path)
     Write-Host "Mevcut data\config.json korundu."
 }
 
-Write-Host "Kurulum dogrulaniyor..."
-$verifyCode = @"
-import cv2
-import easyocr
-import mss
-import numpy
-import PIL
-import psutil
-import tkinter
-import torch
-import ultralytics
-import farmbot
-
-print('farmbot:', farmbot.__version__)
-print('torch:', torch.__version__, '| cuda_available:', torch.cuda.is_available())
-print('numpy:', numpy.__version__, '| cv2:', cv2.__version__, '| ultralytics:', ultralytics.__version__)
-"@
-& $venvPython -c $verifyCode
+Write-Host "Kurulum ve model cikarimi dogrulaniyor..."
+& $venvPython -m farmbot.main --hardware-check --data-dir (Join-Path $root 'data')
 if ($LASTEXITCODE -ne 0) {
-    throw "Paket dogrulamasi basarisiz oldu."
+    Write-Warning "Uyumluluk testi model cikarimini dogrulayamadi. Yukaridaki tanilari kontrol edin."
 }
 
 Write-Host ""

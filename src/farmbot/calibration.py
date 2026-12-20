@@ -15,7 +15,7 @@ CAMERA_CHECKLIST: list[str] = [
     "Kamera mesafesi: Orta-uzak zoom seviyesini kullanın.",
     "İsim etiketleri: Yaratık ve Metin isim etiketleri görünür olsun.",
     "Arayüz düzeni: Gereksiz oyun içi pencereleri kapatın.",
-    "Pencere boyutu: İstemciyi büyütülmüş 1920x1032 konumunda tutun.",
+    "HUD bölgelerini ve tıklama sınırlarını geçerli oyun karesinde kontrol edin.",
 ]
 
 
@@ -57,10 +57,12 @@ def resolve_roi(
         raw_y2 = round(ny2 * height)
     else:
         ax, ay = _anchor_origin(roi.anchor, width, height)
-        raw_x1 = ax + roi.dx
-        raw_y1 = ay + roi.dy
-        raw_x2 = raw_x1 + roi.w
-        raw_y2 = raw_y1 + roi.h
+        scale = min(width / max(1, roi.ref_w), height / max(1, roi.ref_h))
+        raw_x1 = ax + round(roi.dx * scale)
+        raw_y1 = ay + round(roi.dy * scale)
+        roi_width = width if roi.w == roi.ref_w and roi.dx == 0 else max(1, round(roi.w * scale))
+        raw_x2 = raw_x1 + roi_width
+        raw_y2 = raw_y1 + max(1, round(roi.h * scale))
 
     x1 = _clamp(raw_x1, 0, width)
     y1 = _clamp(raw_y1, 0, height)
@@ -121,11 +123,13 @@ class CalibrationProfile:
             for roi in self.exclusions
         ]
 
+    def layout_scale(self, width: int, height: int) -> float:
+        return min(width / self.ref_w, height / self.ref_h)
+
     def safe_playfield_rect(self, width: int, height: int) -> Box:
-        left = int(self.safe_zone_margins.get("left", 0))
-        top = int(self.safe_zone_margins.get("top", 0))
-        right = int(self.safe_zone_margins.get("right", 0))
-        bottom = int(self.safe_zone_margins.get("bottom", 0))
+        scale = self.layout_scale(width, height)
+        left, top, right, bottom = (round(self.safe_zone_margins.get(side, 0) * scale)
+                                    for side in ("left", "top", "right", "bottom"))
 
         x1 = _clamp(left, 0, max(0, width))
         y1 = _clamp(top, 0, max(0, height))

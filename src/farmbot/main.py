@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from contextlib import redirect_stdout
+import importlib
+import os
 import json
 import logging
 import sys
@@ -10,11 +13,9 @@ from typing import Any
 
 from farmbot.config import AppConfig
 from farmbot.logging_setup import configure_logging, install_exception_hooks
-from farmbot.runner import BotRunner
 from farmbot.safety import canonical_key_name, vk_code_for_key
 from farmbot.storage import FarmbotStorage
-from farmbot.vision.overlay import render_overlay, save_overlay_png
-from farmbot.window import Alfa2Window
+from farmbot.window import Alfa2Window, _ensure_dpi_awareness_once
 
 logger = logging.getLogger("farmbot.main")
 
@@ -103,13 +104,8 @@ def run_preflight_checks(config: AppConfig, window: Alfa2Window) -> list[str]:
         issues.append("Alfa2 penceresi simge durumunda (küçültülmüş).")
     elif geom.width <= 0 or geom.height <= 0:
         issues.append("Alfa2 pencere boyutu geçersiz (0x0).")
-    elif (geom.width, geom.height) != (1920, 1032):
-        issues.append(
-            f"Alfa2 pencere boyutu {geom.width}x{geom.height}; önerilen boyut 1920x1032."
-        )
-
-    if not any(rule.enabled for rule in config.target_rules):
-        issues.append("Etkin metin kuralı bulunmuyor (en az 1 aktif kural gerekli).")
+    if not any(rule.enabled for rule in config.active_target_rules()):
+        issues.append("Etkin hedef kuralı bulunmuyor (en az 1 aktif kural gerekli).")
 
     stop_key_ok = False
     pause_key_ok = False
@@ -155,6 +151,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Tek bir salt-okunur yakalama + HUD + tespit + overlay döngüsü çalıştır ve çık.",
     )
+    mode_group.add_argument("--hardware-check", action="store_true",
+                            help="Donanım, paketler ve model çıkarımını giriş göndermeden doğrula.")
+    mode_group.add_argument("--export-learning", type=Path, metavar="KLASÖR",
+                            help="Model, veri ve deneyim geçmişini yeni bir veri klasörüne kopyala.")
+    mode_group.add_argument("--train-dataset", type=Path, metavar="KLASÖR",
+                            help="Onaylı veri seti sürümünden yeni ağırlıklar eğit.")
+    parser.add_argument("--epochs", type=int, default=20, help="Eğitim epoch sayısı.")
     parser.add_argument(
         "--snapshot-out",
         type=str,
@@ -182,6 +185,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _save_snapshot_path(image_bgr: Any, out_path: Path) -> Path:
+    from farmbot.vision.overlay import save_overlay_png
+
     saved = save_overlay_png(image_bgr, out_path.parent, prefix=out_path.stem or "probe")
     if saved != out_path:
         saved.replace(out_path)
@@ -189,6 +194,9 @@ def _save_snapshot_path(image_bgr: Any, out_path: Path) -> Path:
 
 
 def _run_probe(args: argparse.Namespace) -> int:
+    from farmbot.runner import BotRunner
+    from farmbot.vision.overlay import render_overlay, save_overlay_png
+
     data_dir = Path(args.data_dir)
     frame_count = int(args.live_frames)
 
@@ -283,6 +291,32 @@ def _run_probe(args: argparse.Namespace) -> int:
         return 1
 
 
+def _hardware_check(data_dir: Path) -> int:
+    from farmbot.vision.device import HardwareCompatibilityManager, dependency_checks, resolve_model_path
+
+    manager = None
+    with redirect_stdout(sys.stderr):
+        checks = dependency_checks()
+        try:
+            with FarmbotStorage(data_dir) as storage:
+                config = storage.load_config()
+                weights = resolve_model_path(config.yolo_model_path, data_dir)
+                if weights is None and not config.yolo_model_path:
+                    weights = resolve_model_path("models/metin_yolo_best.pt", data_dir)
+                lightweight = resolve_model_path(config.lightweight_model_path, data_dir)
+                manager = HardwareCompatibilityManager(storage.load_machine_settings().get("profile", "auto"))
+                manager.prepare(weights, lightweight, missing_model=weights is None, verify_alternatives=True)
+                result = manager.report(inventory=True, checks=checks)
+                result["ok"] = manager.enabled
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc), "dependencies": checks}
+        finally:
+            if manager is not None:
+                manager.close()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["ok"] else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -290,9 +324,47 @@ def main(argv: list[str] | None = None) -> int:
     if int(args.live_frames) <= 0:
         parser.error("--live-frames pozitif bir tam sayı olmalıdır (> 0).")
 
-    data_dir = Path(args.data_dir)
+    if args.epochs <= 0:
+        parser.error("--epochs pozitif olmalıdır.")
+
+    data_dir = Path(args.data_dir).expanduser().resolve()
+    args.data_dir = data_dir
+    _ensure_dpi_awareness_once()
+    os.environ.setdefault("EASYOCR_MODULE_PATH", str(data_dir / ".cache" / "easyocr"))
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(data_dir / ".cache" / "ultralytics"))
+    os.environ.setdefault("YOLO_AUTOINSTALL", "false")
     configure_logging(data_dir)
     install_exception_hooks("farmbot")
+
+    if args.hardware_check:
+        return _hardware_check(data_dir)
+    if args.export_learning or args.train_dataset:
+        from farmbot.learning import export_learning, train_reviewed_dataset
+
+        try:
+            with FarmbotStorage(data_dir) as storage:
+                output = (export_learning(storage, args.export_learning) if args.export_learning
+                          else train_reviewed_dataset(storage, args.train_dataset, args.epochs))
+            print(output)
+            return 0
+        except Exception as exc:
+            logger.exception("İşlem başarısız")
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if sys.platform != "win32":
+        print("Canlı pencere yakalama ve giriş için Windows gerekli. --hardware-check çevrimdışı çalışır.",
+              file=sys.stderr)
+        return 1
+
+    for module in ("cv2", "numpy", "mss", "psutil", "PIL", "tkinter"):
+        try:
+            importlib.import_module(module)
+        except Exception as exc:
+            message = f"{module} yüklenemedi ({exc}). scripts\\setup_deps.ps1 ile kurulumu doğrulayın."
+            logger.error(message)
+            print(message, file=sys.stderr)
+            return 1
 
     if args.probe_once:
         return _run_probe(args)

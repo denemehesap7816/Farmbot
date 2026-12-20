@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,11 +41,13 @@ _TR_ASCII_MAP = str.maketrans(
     }
 )
 
+_WINDOWS_FONTS = Path(os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "") / "Fonts"
+
 _FONT_CANDIDATES: tuple[str, ...] = (
-    r"C:\Windows\Fonts\seguisb.ttf",
-    r"C:\Windows\Fonts\segoeui.ttf",
-    r"C:\Windows\Fonts\arial.ttf",
-    r"C:\Windows\Fonts\tahoma.ttf",
+    str(_WINDOWS_FONTS / "seguisb.ttf"),
+    str(_WINDOWS_FONTS / "segoeui.ttf"),
+    str(_WINDOWS_FONTS / "arial.ttf"),
+    str(_WINDOWS_FONTS / "tahoma.ttf"),
     "seguisb.ttf",
     "arial.ttf",
 )

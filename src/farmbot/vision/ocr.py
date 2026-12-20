@@ -8,6 +8,7 @@ import logging
 import queue
 import re
 import subprocess
+import sys
 import threading
 import unicodedata
 import weakref
@@ -126,6 +127,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
         if ($null -eq $engine) {
             throw "No Windows.Media.Ocr engine available"
+        }
+        if ($req.cmd -eq "status") {
+            [Console]::Out.WriteLine((@{ok=$true; language=$engine.RecognizerLanguage.LanguageTag} | ConvertTo-Json -Compress))
+            [Console]::Out.Flush()
+            continue
         }
         $bytes = [System.Convert]::FromBase64String([string]$req.png_b64)
         $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
@@ -591,6 +597,19 @@ class _WinOCRWorker:
                         pass
 
 
+def probe_windows_ocr() -> dict[str, Any]:
+    if sys.platform != "win32":
+        return {"ok": False, "error": "Windows gerekli."}
+    worker = _WinOCRWorker()
+    try:
+        response = worker.request('{"cmd":"status"}')
+        return json.loads(response) if response else {"ok": False, "error": "OCR işçisi yanıt vermedi."}
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        worker.stop()
+
+
 class DualOCREngine:
     """Fast persistent Windows.Media.Ocr (tr) bridge paired with lazy EasyOCR (tr)."""
 
@@ -600,10 +619,12 @@ class DualOCREngine:
         enable_winocr: bool = True,
         temp_dir: Path | None = None,
         timeout_sec: float = 1.5,
+        weights_dir: Path | None = None,
     ) -> None:
         del temp_dir  # Kept for API compatibility; WinOCR now communicates purely in-memory.
         self.use_gpu = bool(use_gpu)
         self.enable_winocr = bool(enable_winocr)
+        self.weights_dir = weights_dir
         self.timeout_sec = max(0.05, float(timeout_sec))
         self._lock = threading.Lock()
         self._worker = _WinOCRWorker(timeout_sec=self.timeout_sec)
@@ -719,10 +740,14 @@ class DualOCREngine:
             if self._easyocr_reader is None:
                 import easyocr
 
+                kwargs = {}
+                if self.weights_dir is not None and self.weights_dir.is_dir():
+                    kwargs['model_storage_directory'] = str(self.weights_dir)
                 self._easyocr_reader = easyocr.Reader(
                     ["tr"],
                     gpu=self.use_gpu,
                     download_enabled=False,
+                    **kwargs,
                 )
             return self._easyocr_reader
 

@@ -5,10 +5,13 @@ from dataclasses import replace
 from datetime import datetime
 import logging
 import math
+from queue import Empty, SimpleQueue
+import shutil
 import sys
 import threading
 import time
 import tkinter as tk
+from uuid import uuid4
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Literal
@@ -27,8 +30,9 @@ from farmbot.runner import BotRunner
 from farmbot.safety import _default_key_state_raw, canonical_key_name, vk_code_for_key
 from farmbot.state_machine import BotState
 from farmbot.storage import FarmbotStorage
+from farmbot.vision.device import HardwareCompatibilityManager, REPO_ROOT, resolve_model_path
 from farmbot.vision.overlay import render_overlay, save_overlay_png
-from farmbot.window import Alfa2Window
+from farmbot.window import Alfa2Window, WindowGeometry, monitor_name
 
 try:
     from PIL import Image, ImageTk
@@ -236,6 +240,13 @@ class FarmbotGUI:
         self.config: AppConfig = storage.load_config()
         self.start_mode: Literal["idle", "test", "calibrate"] = start_mode
         self.base_profile = default_alfa2_profile()
+        self.machine = storage.load_machine_settings()
+        self._results = SimpleQueue()
+        self._checking_hardware = False
+        self._capturing_calibration = False
+        self._latest_geometry: WindowGeometry | None = None
+        self._last_displayed_geometry: WindowGeometry | None = None
+        self._calibration_dirty = True
         self.window = Alfa2Window(title_substring=self.config.window_title)
 
         self._runner: BotRunner | None = None
@@ -284,7 +295,8 @@ class FarmbotGUI:
         self.root.title("Alfa2 Farmbot")
         self.root.configure(bg=_BG_DARK)
         self.root.attributes("-topmost", True)
-        self.root.geometry("960x720+40+40")
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{min(960, screen_w - 40)}x{min(720, screen_h - 75)}")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.report_callback_exception = self._handle_callback_exception
 
@@ -316,6 +328,8 @@ class FarmbotGUI:
             self.notebook.select(self.tab_control)
             self.root.after(200, self._start_test_mode)
 
+        if start_mode != "test" and not self.machine.get("calibration"):
+            self.root.after(250, self._first_calibration)
         self._after_id = self.root.after(100, self._poll_updates)
 
     def _handle_callback_exception(self, exc_type: Any, exc_value: Any, exc_tb: Any) -> None:
@@ -434,6 +448,7 @@ class FarmbotGUI:
         self.tab_routes = ttk.Frame(self.notebook)
         self.tab_calibration = ttk.Frame(self.notebook)
         self.tab_sessions = ttk.Frame(self.notebook)
+        self.tab_hardware = ttk.Frame(self.notebook)
 
         self.notebook.add(self.tab_control, text="Kontrol & Test Modu")
         self.notebook.add(self.tab_rules, text="Hedef Kuralları")
@@ -442,12 +457,15 @@ class FarmbotGUI:
         self.notebook.add(self.tab_calibration, text="Kalibrasyon")
         self.notebook.add(self.tab_sessions, text="Oturum Geçmişi")
 
+        self.notebook.add(self.tab_hardware, text="Donanım")
+
         self._build_control_tab()
         self._build_rules_tab()
         self._build_combat_tab()
         self._build_routes_tab()
         self._build_calibration_tab()
         self._build_sessions_tab()
+        self._build_hardware_tab()
 
     def _build_status_bar(self) -> None:
         self.status_var = tk.StringVar(value="Hazır")
@@ -1189,7 +1207,10 @@ class FarmbotGUI:
         self.roi_listbox = tk.Listbox(left, width=26, height=16, bg=_BG_INPUT, fg=_FG_TEXT)
         self.roi_listbox.pack(fill="y", expand=True, pady=4)
         self.roi_listbox.bind("<<ListboxSelect>>", self._on_roi_select)
-        ttk.Button(left, text="Anlık Kareyi Yükle", command=self._load_live_cal_frame).pack(fill="x", pady=2)
+        ttk.Button(left, text="Yeniden Ölç", command=self._recalibrate).pack(fill="x", pady=2)
+        ttk.Button(left, text="Son Kareyi Yükle", command=self._load_live_cal_frame).pack(fill="x", pady=2)
+        self.calibration_geometry_var = tk.StringVar(value="Oyun penceresi ölçümü bekleniyor.")
+        ttk.Label(left, textvariable=self.calibration_geometry_var, wraplength=190).pack(anchor="w")
         ttk.Button(left, text="PNG Dosyası Yükle", command=self._load_png_cal_frame).pack(fill="x", pady=2)
         ttk.Button(left, text="ROI Override Kaydet", style="Start.TButton", command=self._save_roi_override).pack(
             fill="x", pady=6
@@ -1201,6 +1222,7 @@ class FarmbotGUI:
             mid, width=_CAL_W, height=_CAL_H, bg="#0d1016", highlightthickness=1, highlightbackground="#333b4a"
         )
         self.cal_canvas.pack(side="left", fill="both", expand=True)
+        self.cal_canvas.bind("<Configure>", lambda _event: self._redraw_calibration_canvas())
         self.cal_canvas.bind("<ButtonPress-1>", self._cal_drag_start)
         self.cal_canvas.bind("<B1-Motion>", self._cal_drag_move)
         self.cal_canvas.bind("<ButtonRelease-1>", self._cal_drag_end)
@@ -1311,9 +1333,13 @@ class FarmbotGUI:
             self._runner = None
         if runner is not None:
             runner.stop()
+            self.active_hardware_var.set("Görüntü işleme beklemede")
 
     def _launch_runner_async(self, mode: Literal["test", "run"]) -> None:
         if self._closed or self._starting:
+            return
+        if self._checking_hardware:
+            self.status_var.set("Uyumluluk testi tamamlanıyor.")
             return
 
         if self._dirty_config:
@@ -1493,7 +1519,8 @@ class FarmbotGUI:
         self.compact_frame.pack_forget()
         self.notebook.pack(fill="both", expand=True, padx=6, pady=(6, 2))
         self.status_bar.pack(fill="x", side="bottom")
-        self.root.geometry("960x720+40+40")
+        screen_w, screen_h = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{min(960, screen_w - 40)}x{min(720, screen_h - 75)}")
         self._apply_capture_exclusion(self.root)
 
     def _is_preview_visible(self) -> bool:
@@ -1534,6 +1561,12 @@ class FarmbotGUI:
 
         if payload is not None:
             self._render_payload(payload)
+        while True:
+            try:
+                callback = self._results.get_nowait()
+            except Empty:
+                break
+            callback()
         self._drain_route_recorder()
 
         self._after_id = self.root.after(100, self._poll_updates)
@@ -1628,7 +1661,15 @@ class FarmbotGUI:
                 self.alert_banner.pack_forget()
 
         if device is not None:
-            self.stat_vars["device"].set(f"{device.free_vram_mb}/{device.total_vram_mb} MB ({device.mode})")
+            vram = f" · {device.free_vram_mb}/{device.total_vram_mb} MiB VRAM" if device.total_vram_mb else ""
+            self.stat_vars["device"].set(f"{device.yolo_device if device.mode != 'opencv' else 'OpenCV'}{vram}")
+            performance = payload.get("performance")
+            if performance:
+                self.active_hardware_var.set(
+                    f"{device.yolo_device if device.mode != 'opencv' else 'OpenCV'} · "
+                    f"{performance.name} · {payload.get('capture_target_fps', performance.fps):.1f} FPS · {performance.image_size} px · "
+                    f"{performance.threads} iş parçacığı"
+                )
             dev_warn = getattr(device, "warning", None)
             if dev_warn:
                 warn_text = str(dev_warn)
@@ -1648,6 +1689,11 @@ class FarmbotGUI:
 
         if frame is not None:
             self._latest_raw_frame = frame
+            self._latest_geometry = payload.get("geometry")
+            if self._latest_geometry is not None:
+                self._show_calibration_geometry(self._latest_geometry)
+                if not self.machine.get("calibration") and not self._capturing_calibration:
+                    self._accept_calibration_frame(frame, self._latest_geometry)
             if hud is not None and device is not None and self._is_preview_visible():
                 overlay = render_overlay(
                     frame_bgr=frame,
@@ -1676,6 +1722,9 @@ class FarmbotGUI:
             self._show_pil_warning(canvas)
             return
         h, w = img_bgr.shape[:2]
+        cw, ch = canvas.winfo_width(), canvas.winfo_height()
+        if cw > 1 and ch > 1:
+            max_w, max_h = min(max_w, cw), min(max_h, ch)
         scale = min(max_w / max(1, w), max_h / max(1, h))
         dw = max(1, int(round(w * scale)))
         dh = max(1, int(round(h * scale)))
@@ -1874,8 +1923,24 @@ class FarmbotGUI:
     # ── Combat / Settings Handlers ──────────────────────────────────────────
     def _browse_yolo(self) -> None:
         path = filedialog.askopenfilename(title="YOLO Model Seç", filetypes=[("PyTorch Weights", "*.pt"), ("All", "*.*")])
-        if path:
-            self.combat_vars["yolo_model_path"].set(path)
+        if not path:
+            return
+        try:
+            model = Path(path).resolve()
+            # Keep model references relative to one of the existing search roots.
+            for root in (self.storage.data_dir.resolve(), REPO_ROOT):
+                if model.is_relative_to(root):
+                    self.combat_vars["yolo_model_path"].set(model.relative_to(root).as_posix())
+                    return
+            models = self.storage.data_dir / "models"
+            models.mkdir(exist_ok=True)
+            destination = models / model.name
+            if destination.exists():
+                destination = models / f"{model.stem}_{uuid4().hex[:8]}{model.suffix}"
+            shutil.copy2(model, destination)
+            self.combat_vars["yolo_model_path"].set(f"models/{destination.name}")
+        except OSError as exc:
+            messagebox.showerror("Model kopyalanamadı", str(exc))
 
     def _parse_and_validate_combat_form(
         self,
@@ -2182,7 +2247,7 @@ class FarmbotGUI:
                             capture_mode=self.config.capture_mode,
                         )
                         ocr = DualOCREngine(use_gpu=False)
-                        profile = self.base_profile.apply_overrides(self.config.roi_overrides)
+                        profile = self.base_profile.apply_overrides(self.machine.get("roi_overrides", self.config.roi_overrides))
                         hud_reader = HudReader(profile, ocr_engine=ocr)
                     geom = self.window.geometry()
                     if geom is not None and not geom.minimized:
@@ -2511,6 +2576,168 @@ class FarmbotGUI:
         self._refresh_routes_list()
 
     # ── Calibration Handlers ────────────────────────────────────────────────
+    def _build_hardware_tab(self) -> None:
+        panel = ttk.Frame(self.tab_hardware, padding=10)
+        panel.pack(fill="both", expand=True)
+        controls = ttk.Frame(panel)
+        controls.pack(fill="x", pady=(0, 8))
+        self.hardware_profile_var = tk.StringVar(value={
+            "auto": "Otomatik", "low": "Düşük", "balanced": "Dengeli", "high": "Yüksek",
+        }.get(self.machine.get("profile", "auto"), "Otomatik"))
+        ttk.Label(controls, text="Performans profili").pack(side="left")
+        choice = ttk.Combobox(controls, state="readonly", textvariable=self.hardware_profile_var,
+                              values=("Otomatik", "Düşük", "Dengeli", "Yüksek"), width=11)
+        choice.pack(side="left", padx=6)
+        choice.bind("<<ComboboxSelected>>", self._save_hardware_profile)
+        ttk.Button(controls, text="Uyumluluk Testi", command=self._test_hardware).pack(side="left", padx=6)
+        ttk.Button(controls, text="Yeniden Kalibre Et",
+                   command=lambda: self._recalibrate(select_tab=True)).pack(side="left")
+        self.active_hardware_var = tk.StringVar(value="Görüntü işleme beklemede")
+        ttk.Label(panel, textvariable=self.active_hardware_var).pack(anchor="w", pady=(0, 8))
+        results = ttk.Frame(panel)
+        results.pack(fill="both", expand=True)
+        self.hardware_output = tk.Text(results, wrap="word", height=12, state="disabled",
+                                       background=_BG_INPUT, foreground=_FG_TEXT)
+        scrollbar = ttk.Scrollbar(results, command=self.hardware_output.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.hardware_output.configure(yscrollcommand=scrollbar.set)
+        self.hardware_output.pack(side="left", fill="both", expand=True)
+        manager = HardwareCompatibilityManager()
+        self._write_hardware_report([f"{manager.cores} mantıksal CPU · {manager.ram_mb} MiB RAM",
+                                     "GPU, sürücü ve çıkarım sonuçları için Uyumluluk Testi’ni çalıştırın."])
+
+    def _write_hardware_report(self, lines: list[str]) -> None:
+        self.hardware_output.configure(state="normal")
+        self.hardware_output.delete("1.0", "end")
+        self.hardware_output.insert("1.0", "\n".join(lines))
+        self.hardware_output.configure(state="disabled")
+
+    def _save_hardware_profile(self, _event: tk.Event) -> None:
+        key = {"Otomatik": "auto", "Düşük": "low", "Dengeli": "balanced", "Yüksek": "high"}[
+            self.hardware_profile_var.get()]
+        self.storage.update_machine_settings(profile=key)
+        self.machine["profile"] = key
+        self.status_var.set("Performans profili kaydedildi. Sonraki başlatmada uygulanacak.")
+
+    def _test_hardware(self) -> None:
+        if self._checking_hardware or self._starting:
+            return
+        with self._runner_lock:
+            if self._runner is not None and self._runner.is_running():
+                self.status_var.set("Uyumluluk testi için çalışan oturumu durdurun.")
+                return
+        self._checking_hardware = True
+        self._set_start_buttons_enabled(False)
+        self._write_hardware_report(["Model ve görüntü işleme testi çalışıyor…"])
+        config = self.config
+        data_dir = self.storage.data_dir
+        profile = self.machine.get("profile", "auto")
+
+        def worker() -> None:
+            manager = HardwareCompatibilityManager(profile)
+            try:
+                weights = resolve_model_path(config.yolo_model_path or "models/metin_yolo_best.pt", data_dir)
+                manager.prepare(weights, resolve_model_path(config.lightweight_model_path, data_dir),
+                                missing_model=weights is None, verify_alternatives=True)
+                report = manager.report(inventory=True)
+                lines = [f"{report['cpu']} · {report['logical_cpus']} mantıksal CPU · {report['ram_mb']} MiB RAM"]
+                for adapter in report["adapters"]:
+                    lines.append(f"{adapter.get('Name')} · sürücü {adapter.get('DriverVersion')} · "
+                                 f"aygıt durumu {adapter.get('ConfigManagerErrorCode')}")
+                for display in report["monitors"]:
+                    lines.append(f"Monitör · {display['width']} × {display['height']} · "
+                                 f"({display['left']}, {display['top']})")
+                lines.append(f"PyTorch CUDA çalışma zamanı · {report['pytorch_cuda_runtime'] or '--'}")
+                for attempt in report["attempts"]:
+                    detail = f"{attempt['ms']:.1f} ms · {attempt.get('adapter', '')}" if "ms" in attempt else attempt["detail"]
+                    lines.append(f"{attempt['backend']} · {attempt['status']} · {detail}")
+                decision = report["decision"]
+                lines.append(f"Test seçimi · {decision['mode']} / {decision['yolo_device']} · {report['profile']['name']}")
+                if decision["warning"]:
+                    lines.append(decision["warning"])
+                ocr = report["windows_ocr"]
+                lines.append(f"Windows OCR · {ocr.get('language') or ocr.get('error')}")
+                lines.extend(f"{name} · {version}" for name, version in report["dependencies"].items())
+            except Exception as exc:
+                lines = [f"Uyumluluk testi tamamlanamadı · {exc}"]
+            finally:
+                manager.close()
+            self._results.put(lambda: self._finish_hardware_test(lines))
+
+        threading.Thread(target=worker, name="farmbot-hardware-check", daemon=True).start()
+
+    def _finish_hardware_test(self, lines: list[str]) -> None:
+        self._checking_hardware = False
+        self._set_start_buttons_enabled(True)
+        self._write_hardware_report(lines)
+
+    def _first_calibration(self) -> None:
+        if not self._closed and not self.machine.get("calibration") and not self._starting:
+            self._recalibrate(select_tab=True, automatic=True)
+
+    def _recalibrate(self, *, select_tab: bool = False, automatic: bool = False) -> None:
+        if self._capturing_calibration:
+            return
+        with self._runner_lock:
+            if self._runner is not None and self._runner.mode == "run" and self._runner.is_running():
+                self.status_var.set("Kalibrasyon için canlı oturumu durdurun.")
+                return
+        geom = self.window.geometry()
+        if geom is None or geom.minimized:
+            if not automatic:
+                self.status_var.set("Kalibrasyon için oyun penceresini açın.")
+            return
+        if select_tab:
+            self.notebook.select(self.tab_calibration)
+        self._capturing_calibration = True
+        self.status_var.set("Kalibrasyon karesi alınıyor…")
+        capture_mode = self.config.capture_mode
+        window = self.window
+
+        def worker() -> None:
+            from farmbot.capture import FrameCapture
+
+            capture = FrameCapture(window, capture_mode=capture_mode)
+            captured = None
+            try:
+                captured = capture.grab()
+            except Exception:
+                logger.exception("Kalibrasyon karesi alınamadı")
+            finally:
+                capture.close()
+                self._results.put(lambda: self._finish_calibration(captured))
+
+        threading.Thread(target=worker, name="farmbot-calibration", daemon=True).start()
+
+    def _finish_calibration(self, captured) -> None:
+        self._capturing_calibration = False
+        if captured is None:
+            self.status_var.set("Kare alınamadı. Oyunu öne getirip kalibrasyonu tekrar deneyin.")
+            return
+        self._accept_calibration_frame(captured.image_bgr, captured.geometry)
+
+    def _show_calibration_geometry(self, geometry: WindowGeometry) -> None:
+        changed = self.machine.get("calibration") != geometry.calibration_key
+        if self._last_displayed_geometry == geometry and changed == self._calibration_dirty:
+            return
+        self._last_displayed_geometry = geometry
+        self._calibration_dirty = changed
+        note = "\nPencere boyutu veya DPI değişti. Ölçümü yenileyin." if changed else ""
+        self.calibration_geometry_var.set(
+            f"{geometry.width} × {geometry.height} · DPI {geometry.dpi}/{geometry.monitor_dpi or geometry.dpi}\n"
+            f"{monitor_name(geometry.monitor)} · ({geometry.client_x}, {geometry.client_y}){note}"
+        )
+
+    def _accept_calibration_frame(self, frame: np.ndarray, geometry: WindowGeometry) -> None:
+        self._cal_frame_bgr = frame
+        self._clear_pending_roi()
+        key = geometry.calibration_key
+        self.storage.update_machine_settings(calibration=key)
+        self.machine["calibration"] = key
+        self._show_calibration_geometry(geometry)
+        self._redraw_calibration_canvas()
+        self.status_var.set("Pencere ölçüldü. HUD bölgelerini kare üzerinde kontrol edin.")
+
     def _load_calibration_roi_list(self) -> None:
         self.roi_listbox.delete(0, "end")
         for name in self.base_profile.rois:
@@ -2585,7 +2812,7 @@ class FarmbotGUI:
         roi_name = self._selected_roi_name()
         if not roi_name:
             return
-        profile = self.base_profile.apply_overrides(self.config.roi_overrides)
+        profile = self.base_profile.apply_overrides(self.machine.get("roi_overrides", self.config.roi_overrides))
         roi = profile.rois[roi_name]
         x1, y1, x2, y2 = resolve_roi(roi, w, h)
         self.roi_readout_var.set(f"{roi_name}\n({x1}, {y1}) -> ({x2}, {y2})\nw={x2-x1}, h={y2-y1}")
@@ -2648,24 +2875,25 @@ class FarmbotGUI:
             "bottom_right": w,
         }[base_roi.anchor]
         anchor_y = 0 if base_roi.anchor.startswith("top_") else h
-        new_overrides = dict(self.config.roi_overrides)
+        new_overrides = dict(self.machine.get("roi_overrides", self.config.roi_overrides))
         new_overrides[roi_name] = {
             "anchor": base_roi.anchor,
             "dx": x1 - anchor_x,
             "dy": y1 - anchor_y,
             "w": x2 - x1,
             "h": y2 - y1,
+            "ref_w": w,
+            "ref_h": h,
         }
         try:
-            candidate = replace(self.config, roi_overrides=new_overrides)
-            self.storage.save_config(candidate)
+            self.storage.update_machine_settings(roi_overrides=new_overrides)
         except (ValueError, OSError) as exc:
             messagebox.showerror("Hata", f"ROI override kaydedilemedi:\n{exc}")
             return
-        self.config = candidate
+        self.machine["roi_overrides"] = new_overrides
         self._clear_pending_roi()
         self._redraw_calibration_canvas()
-        messagebox.showinfo("Kaydedildi", f"{roi_name} override kaydedildi.")
+        messagebox.showinfo("Kaydedildi", f"{roi_name} ölçümü kaydedildi. Sonraki başlatmada uygulanacak.")
 
     # ── Lifecycle ───────────────────────────────────────────────────────────
     def run(self) -> None:

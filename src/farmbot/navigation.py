@@ -9,6 +9,7 @@ from typing import Any, Literal
 import cv2
 import numpy as np
 
+from farmbot.calibration import REF_HEIGHT, REF_WIDTH
 from farmbot.config import PatrolConfig
 
 _HEADING_ERR_THRESHOLD_RAD = math.radians(25.0)
@@ -237,7 +238,7 @@ class SmartNavigator:
         self,
         config: PatrolConfig,
         input_ctrl: Any,
-        frame_size: tuple[int, int] = (1920, 1032),
+        frame_size: tuple[int, int] = (REF_WIDTH, REF_HEIGHT),
     ) -> None:
         self.config = config
         self.input_ctrl = input_ctrl

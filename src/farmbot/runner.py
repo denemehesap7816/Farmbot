@@ -30,7 +30,7 @@ from farmbot.safety import (
 from farmbot.state_machine import BotState, FarmbotFSM
 from farmbot.storage import FarmbotStorage
 from farmbot.vision.detector import Detection, HybridMetinDetector
-from farmbot.vision.device import DeviceManager
+from farmbot.vision.device import HardwareCompatibilityManager, resolve_model_path
 from farmbot.vision.hud import HudReader, HudSnapshot
 from farmbot.vision.ocr import DualOCREngine
 from farmbot.vision.tracking import TargetTracker
@@ -96,33 +96,35 @@ class BotRunner:
         self.dry_run: bool = mode == "test"
         self.on_update = on_update
 
+        machine = storage.load_machine_settings()
         base_profile = profile if profile is not None else default_alfa2_profile()
-        self.profile = base_profile.apply_overrides(config.roi_overrides)
+        overrides = machine.get("roi_overrides", config.roi_overrides)
+        self.profile = base_profile.apply_overrides(overrides)
 
         self.window = Alfa2Window(title_substring=config.window_title)
+        self.device_mgr = HardwareCompatibilityManager(machine.get("profile", "auto"))
+        weights = resolve_model_path(config.yolo_model_path, storage.data_dir)
+        lightweight = resolve_model_path(config.lightweight_model_path, storage.data_dir)
+        self.device_mgr.prepare(weights, lightweight, missing_model=bool(config.yolo_model_path and not weights))
+        performance = self.device_mgr.profile
         self.capture = FrameCapture(
             self.window,
             capture_mode=config.capture_mode,
             freeze_sec=config.safety.freeze_sec,
+            target_fps=performance.fps,
         )
-        self.device_mgr = DeviceManager()
-        self.device_decision = self.device_mgr.select_device()
-        self.ocr = DualOCREngine(use_gpu=self.device_decision.ocr_gpu)
-        self.hud_reader = HudReader(
-            self.profile,
-            ocr_engine=self.ocr,
-            coords_ocr_interval_sec=0.35,
-            chat_ocr_interval_sec=1.0,
-        )
+        self.ocr = DualOCREngine(use_gpu=False, weights_dir=storage.data_dir / "ocr_models")
+        self.hud_reader = self._build_hud_reader()
+        self._hud_geometry = None
+        self._control_geometry = None
+        self._analysis_ms = 0.0
         self.detector = HybridMetinDetector(
             profile=self.profile,
             rules=config.active_target_rules(),
             glow_profiles=config.glow_profiles,
             ocr=self.ocr,
             device_mgr=self.device_mgr,
-            yolo_model_path=config.yolo_model_path,
             allow_unlabeled_glow=config.safety.allow_unlabeled_glow,
-            device_decision=self.device_decision,
             farm_mode=config.farm_mode,
         )
         self.watchdog = SafetyWatchdog(
@@ -169,7 +171,7 @@ class BotRunner:
         self._tracking_view_change = 0.0
         self._session_id: int | None = None
         self._safety_log: collections.deque[str] = collections.deque(maxlen=100)
-        self._prekill_frames: collections.deque[tuple[Any, list[Any]]] = collections.deque(maxlen=3)
+        self._prekill_frames: collections.deque[tuple[Any, list[Any]]] = collections.deque(maxlen=performance.history_frames)
         self._last_loop_ts: float | None = None
         self._fps: float = 0.0
         self._motion_ref_thumb: Any = None
@@ -178,6 +180,18 @@ class BotRunner:
         self._last_error: str | None = None
         self._consecutive_errors: int = 0
         self._pause_sync_local = threading.local()
+
+    @property
+    def device_decision(self):
+        return self.device_mgr.decision
+
+    def _build_hud_reader(self) -> HudReader:
+        performance = self.device_mgr.profile
+        return HudReader(
+            self.profile, ocr_engine=self.ocr,
+            coords_ocr_interval_sec=performance.coords_interval,
+            chat_ocr_interval_sec=performance.chat_interval,
+        )
 
     @property
     def _syncing_fsm_pause(self) -> bool:
@@ -307,6 +321,7 @@ class BotRunner:
             self._live_blacklist = ()
             self._tracker.reset()
             self._tracking_geometry = None
+            self._control_geometry = None
             self._stop_event.clear()
             self._last_loop_ts = None
             self._fps = 0.0
@@ -359,9 +374,15 @@ class BotRunner:
 
     def _analyze(self, captured: CapturedFrame, capture_ms: float, blacklist: tuple, *, track: bool) -> AnalyzedFrame:
         start = time.perf_counter()
+        geom = captured.geometry
+        layout = (geom.hwnd, geom.calibration_key)
+        if self._hud_geometry != layout:
+            self.hud_reader = self._build_hud_reader()
+            self._hud_geometry = layout
         hud = self.hud_reader.read(captured.image_bgr, read_text=True)
         ocr_ms = (time.perf_counter() - start) * 1000
         start = time.perf_counter()
+        old_profile = self.device_mgr.profile
         with self._analysis_lock:
             generation = self._analysis_generation
             min_confidence = self.config.min_target_confidence
@@ -369,6 +390,10 @@ class BotRunner:
                 captured.image_bgr, blacklist_points=blacklist,
                 ocr_deadline=captured.ts + _MAX_FRAME_AGE_SEC - 0.15 if track else None,
             )
+        performance = self.device_mgr.profile
+        if old_profile != performance:
+            self.capture.target_fps = performance.fps
+            self.hud_reader = self._build_hud_reader()
         if track:
             view_change = max(self.navigator.last_camera_turn_at, self.input_ctrl.last_click_at)
             if self._tracking_geometry != captured.geometry or self._tracking_view_change != view_change:
@@ -377,8 +402,16 @@ class BotRunner:
                 self._tracking_view_change = view_change
             if captured.ts >= view_change:
                 detections = self._tracker.update(detections, captured.ts, min_confidence)
-        return AnalyzedFrame(captured, capture_ms, hud, ocr_ms, detections,
-                             (time.perf_counter() - start) * 1000, generation, blacklist)
+        detect_ms = (time.perf_counter() - start) * 1000
+        if track:
+            self.device_mgr.refresh_vram()
+        if track and self.device_mgr.requested_profile == "auto":
+            elapsed_ms = ocr_ms + detect_ms
+            self._analysis_ms = .85 * self._analysis_ms + .15 * elapsed_ms if self._analysis_ms else elapsed_ms
+            # Prefer the newest frame without oversampling the desktop when OCR/analysis lags.
+            self.capture.target_fps = min(performance.fps, max(4, 1_250 / max(1, self._analysis_ms)))
+        return AnalyzedFrame(captured, capture_ms, hud, ocr_ms, detections, detect_ms,
+                             generation, blacklist)
 
     def _analysis_loop(self) -> None:
         try:
@@ -400,6 +433,7 @@ class BotRunner:
                 _publish_latest(self._latest_analysis, analysis)
         finally:
             self.ocr.close()
+            self.device_mgr.close()
 
     def pause_toggle(self) -> None:
         # Side effects (release_all, reset_freeze, state transition) run once in _on_safety_event.
@@ -573,7 +607,7 @@ class BotRunner:
             if failure == "analysis_lost" and not self._received_analysis:
                 warmup_timeout = (
                     _FIRST_YOLO_ANALYSIS_TIMEOUT_SEC
-                    if (self.detector.yolo.enabled and self.config.farm_mode == "metin")
+                    if (self.device_mgr.enabled and self.config.farm_mode == "metin")
                     else _FIRST_ANALYSIS_TIMEOUT_SEC
                 )
                 timeout = max(timeout, warmup_timeout)
@@ -691,12 +725,24 @@ class BotRunner:
                 frame_age > _MAX_FRAME_AGE_SEC or not captured.geometry.foreground
                 or self.window.geometry() != captured.geometry or self._stop_event.is_set()
             )
+            geometry = captured.geometry
+            layout = (geometry.hwnd, geometry.calibration_key)
+            layout_changed = False
+            if not hard_stale and layout != self._control_geometry:
+                layout_changed = self._control_geometry is not None
+                self._control_geometry = layout
+                if layout_changed:
+                    self.input_ctrl.release_all()
+                    self.fsm.reset_client_geometry()
+                    self._live_blacklist = ()
+                    self._prekill_frames.clear()
+                    self._motion_ref_thumb = self._motion_ref_ts = None
             soft_stale = streaming and not self.dry_run and (
                 analysis.generation != self._analysis_generation
                 or analysis.blacklist != self._live_blacklist
                 or captured.ts < max(self.navigator.last_camera_turn_at, self.input_ctrl.last_click_at)
             )
-            stale = hard_stale or soft_stale
+            stale = hard_stale or soft_stale or layout_changed
             if stale:
                 if hard_stale:
                     self.input_ctrl.release_all()
@@ -705,6 +751,10 @@ class BotRunner:
                 if self.config.dataset_harvest_enabled and hud.target_present and (
                     hud.target_hp_pct is None or hud.target_hp_pct > 15.0
                 ):
+                    byte_budget = max(16, min(64, self.device_mgr.available_ram_mb // 32)) * 1024 ** 2
+                    limit = min(self.device_mgr.profile.history_frames, max(1, byte_budget // frame.nbytes))
+                    while len(self._prekill_frames) >= limit:
+                        self._prekill_frames.popleft()
                     self._prekill_frames.append((frame, detections))
                 if streaming:
                     self.input_ctrl.target_frame = (captured.geometry, captured.ts + _MAX_FRAME_AGE_SEC)
@@ -743,6 +793,9 @@ class BotRunner:
 
         payload = {
             "frame_bgr": frame,
+            "geometry": captured.geometry,
+            "performance": self.device_mgr.profile,
+            "capture_target_fps": self.capture.target_fps,
             "hud": hud,
             "detections": detections,
             "report": report,
@@ -798,6 +851,7 @@ class BotRunner:
                 try:
                     if analysis_thread is None and not thread_alive:
                         self.ocr.close()
+                        self.device_mgr.close()
                 finally:
                     try:
                         if capture_thread is None and not thread_alive:

@@ -11,14 +11,21 @@ SW_RESTORE = 9
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 _DEFAULT_DPI = 96
 
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_WNDENUMPROC = getattr(ctypes, 'WINFUNCTYPE', ctypes.CFUNCTYPE)(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _DPI_AWARENESS_SET = False
 _USER32: ctypes.WinDLL | None = None
+_GET_MONITOR_DPI = None
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32)]
 
 
 def _get_user32() -> ctypes.WinDLL | None:
     """Return a privately configured user32 WinDLL instance on Windows."""
-    global _USER32
+    global _USER32, _GET_MONITOR_DPI
     if sys.platform != "win32":
         return None
     if _USER32 is not None:
@@ -50,6 +57,11 @@ def _get_user32() -> ctypes.WinDLL | None:
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
 
+    user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.MonitorFromWindow.restype = wintypes.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFOEXW)]
+    user32.GetMonitorInfoW.restype = wintypes.BOOL
+
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
 
@@ -74,6 +86,14 @@ def _get_user32() -> ctypes.WinDLL | None:
         user32.SetProcessDPIAware.argtypes = []
         user32.SetProcessDPIAware.restype = wintypes.BOOL
 
+    try:
+        shcore = ctypes.WinDLL("shcore")
+        _GET_MONITOR_DPI = shcore.GetDpiForMonitor
+        _GET_MONITOR_DPI.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                    ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT)]
+        _GET_MONITOR_DPI.restype = ctypes.c_long
+    except (AttributeError, OSError):
+        pass
     _USER32 = user32
     return _USER32
 
@@ -140,6 +160,25 @@ class WindowGeometry:
     dpi: int
     minimized: bool
     foreground: bool
+    monitor: int = 0
+    monitor_dpi: int = 0
+
+    @property
+    def calibration_key(self) -> str:
+        display_dpi = self.monitor_dpi or self.dpi
+        return f"{self.width}x{self.height}@{self.dpi}/{display_dpi}"
+
+    def client_to_screen(self, x: int, y: int) -> tuple[int, int]:
+        return self.client_x + x, self.client_y + y
+
+
+def monitor_name(handle: int) -> str:
+    user32 = _get_user32()
+    if user32 is None or not handle:
+        return "--"
+    info = _MONITORINFOEXW()
+    info.cbSize = ctypes.sizeof(info)
+    return info.szDevice if user32.GetMonitorInfoW(handle, ctypes.byref(info)) else "--"
 
 
 class Alfa2Window:
@@ -257,6 +296,10 @@ class Alfa2Window:
         if dpi <= 0:
             dpi = _DEFAULT_DPI
 
+        monitor = int(user32.MonitorFromWindow(hwnd, 2) or 0)
+        display_x, display_y = wintypes.UINT(), wintypes.UINT()
+        if monitor and _GET_MONITOR_DPI:
+            _GET_MONITOR_DPI(monitor, 0, ctypes.byref(display_x), ctypes.byref(display_y))
         minimized = bool(user32.IsIconic(hwnd))
         foreground = int(user32.GetForegroundWindow() or 0) == hwnd
 
@@ -269,6 +312,8 @@ class Alfa2Window:
             dpi=dpi,
             minimized=minimized,
             foreground=foreground,
+            monitor=monitor,
+            monitor_dpi=int(display_x.value or dpi),
         )
 
     def is_foreground(self) -> bool:

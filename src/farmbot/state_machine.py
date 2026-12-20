@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from farmbot.calibration import REF_HEIGHT, REF_WIDTH
 from farmbot.combat import CombatController
 from farmbot.config import AppConfig
 from farmbot.navigation import SmartNavigator
@@ -194,7 +195,7 @@ class FarmbotFSM:
         self._stuck_retries: int = 0
         self._loot_until: float | None = None
         self._consecutive_losses: int = 0
-        self._last_frame_size: tuple[int, int] = (1920, 1032)
+        self._last_frame_size: tuple[int, int] = (REF_WIDTH, REF_HEIGHT)
         self._approach_target: Detection | None = None
         self._approach_started_at: float | None = None
         self._approach_last_seen_at: float | None = None
@@ -249,6 +250,19 @@ class FarmbotFSM:
             self._clear_approach_state()
         self.state = state
         self.reason = reason
+
+    def reset_client_geometry(self) -> None:
+        """Clear target state that was measured in the previous client layout."""
+        self._clear_attack_state()
+        self._clear_approach_state()
+        self._deferred_target = None
+        self._scouted_next_target = None
+        self._deferred_miss_frames = 0
+        self._verify_deadline = None
+        self._verify_approach_retried = False
+        self._blacklist.clear()
+        if self.state in (BotState.APPROACH_SELECT, BotState.VERIFY_TARGET, BotState.ATTACKING):
+            self.set_state(BotState.SEARCH_CAMERA, reason="client_geometry_changed")
 
     def add_blacklist(self, pt: tuple[int, int], now: float) -> None:
         key = (int(pt[0]), int(pt[1]))
@@ -532,7 +546,9 @@ class FarmbotFSM:
                 else self._active_target_meta.get("level")
             )
         )
+        fw, fh = self._last_frame_size
         self._deferred_target = _DeferredTarget(
+            match_radius_px=_DEFERRED_MATCH_RADIUS_PX * min(fw / REF_WIDTH, fh / REF_HEIGHT),
             click_point=(int(pt[0]), int(pt[1])),
             label=label,
             level=level,
@@ -666,7 +682,7 @@ class FarmbotFSM:
                         or fuzzy_matches_metin(d.label, label) >= _TARGET_IDENTITY_THRESHOLD
                     )
                     and math.hypot(d.click_point[0] - last_pt[0], d.click_point[1] - last_pt[1])
-                    <= _APPROACH_TRACK_RADIUS_PX
+                    <= _APPROACH_TRACK_RADIUS_PX * min(fw / REF_WIDTH, fh / REF_HEIGHT)
                 ]
                 if compat:
                     return min(
@@ -695,7 +711,7 @@ class FarmbotFSM:
                 or fuzzy_matches_metin(d.label, target.label) >= _TARGET_IDENTITY_THRESHOLD
             )
             and math.hypot(d.click_point[0] - last_pt[0], d.click_point[1] - last_pt[1])
-            <= _APPROACH_TRACK_RADIUS_PX
+            <= _APPROACH_TRACK_RADIUS_PX * min(fw / REF_WIDTH, fh / REF_HEIGHT)
         ]
         if not compat:
             return None
@@ -938,7 +954,9 @@ class FarmbotFSM:
             accepted,
             key=lambda d: math.hypot(d.click_point[0] - tx, d.click_point[1] - ty),
         )
-        if math.hypot(best.click_point[0] - tx, best.click_point[1] - ty) <= _TRACK_MATCH_RADIUS_PX:
+        fw, fh = frame_size if frame_size is not None else self._last_frame_size
+        radius = _TRACK_MATCH_RADIUS_PX * min(fw / REF_WIDTH, fh / REF_HEIGHT)
+        if math.hypot(best.click_point[0] - tx, best.click_point[1] - ty) <= radius:
             if update_track:
                 self._tracked_target_pt = best.click_point
             return best
@@ -1831,7 +1849,7 @@ class FarmbotFSM:
                         level=next_spotted.level,
                         saved_at=now,
                         track_id=next_spotted.track_id,
-                        match_radius_px=64.0,
+                        match_radius_px=64.0 * min(frame_size[0] / REF_WIDTH, frame_size[1] / REF_HEIGHT),
                     )
                     actions.append("scout_next_ready")
                 elif self._scouted_next_target is not None or (

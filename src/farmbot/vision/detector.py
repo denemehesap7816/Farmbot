@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any, Literal
 
 import cv2
@@ -14,7 +12,7 @@ import numpy as np
 
 from farmbot.calibration import CalibrationProfile
 from farmbot.config import FarmMode, GlowProfile, TargetRule
-from farmbot.vision.device import DeviceManager
+from farmbot.vision.device import HardwareCompatibilityManager
 from farmbot.vision.ocr import match_target_pattern, parse_target_header
 
 logger = logging.getLogger(__name__)
@@ -500,83 +498,16 @@ class GlowCooccurrenceDetector:
         return deduped
 
 
-class YoloMetinDetector:
-    """Optional YOLO detector that cleanly disables itself when no weights exist."""
-
-    def __init__(self, model_path: str | None, device: str = "cpu") -> None:
-        self.model_path = model_path
-        self.device = device
-        self.model: Any = None
-        self.enabled = False
-
-        if not model_path:
-            return
-
-        resolved_path: str | None = None
-        if os.path.isfile(model_path):
-            resolved_path = model_path
-        elif not os.path.isabs(model_path):
-            candidate = Path(__file__).resolve().parents[3] / model_path
-            if candidate.is_file():
-                resolved_path = str(candidate)
-        if not resolved_path:
-            return
-
-        try:
-            from ultralytics import YOLO
-
-            self.model_path = resolved_path
-            self.model = YOLO(resolved_path)
-            self.enabled = True
-        except Exception as exc:
-            logger.warning("Failed to load YOLO model %s: %s", resolved_path, exc)
-            self.model = None
-            self.enabled = False
-
-    def detect(self, frame_bgr: np.ndarray) -> list[Detection]:
-        if not self.enabled or self.model is None or frame_bgr is None or frame_bgr.size == 0:
-            return []
-
-        try:
-            results = self.model.predict(
-                source=frame_bgr,
-                device=self.device,
-                half=self.device.startswith("cuda"),
-                verbose=False,
-            )
-        except Exception as exc:
-            logger.warning("YOLO predict failed: %s", exc)
-            return []
-
-        detections: list[Detection] = []
-        for res in results:
-            boxes = getattr(res, "boxes", None)
-            names = getattr(res, "names", {})
-            if boxes is None:
-                continue
-            for b in boxes:
-                xyxy = b.xyxy[0].tolist()
-                x1, y1, x2, y2 = (int(round(v)) for v in xyxy)
-                conf = float(b.conf[0].item()) if hasattr(b, "conf") else 0.0
-                cls_id = int(b.cls[0].item()) if hasattr(b, "cls") else 0
-                label = str(names.get(cls_id, "Metin")) if isinstance(names, dict) else "Metin"
-                cx = (x1 + x2) // 2
-                cy = (y1 + y2) // 2
-                detections.append(
-                    Detection(
-                        box=(x1, y1, x2, y2),
-                        click_point=(cx, cy),
-                        source="yolo",
-                        label=label,
-                        level=None,
-                        confidence=conf,
-                        score=conf,
-                        rule_priority=None,
-                        accepted=True,
-                        reject_reason=None,
-                    )
-                )
-        return detections
+def restore_client_coordinates(det: Detection, working_size: tuple[int, int],
+                               client_size: tuple[int, int]) -> Detection:
+    dw, dh = working_size
+    width, height = client_size
+    x1, y1, x2, y2 = det.box
+    x, y = det.click_point
+    box = (round(x1 * width / dw), round(y1 * height / dh),
+           round(x2 * width / dw), round(y2 * height / dh))
+    point = (min(width - 1, round(x * width / dw)), min(height - 1, round(y * height / dh)))
+    return replace(det, box=box, click_point=point)
 
 
 class HybridMetinDetector:
@@ -588,11 +519,9 @@ class HybridMetinDetector:
         rules: list[TargetRule],
         glow_profiles: list[GlowProfile],
         ocr: Any,
-        device_mgr: DeviceManager,
-        yolo_model_path: str | None = None,
+        device_mgr: HardwareCompatibilityManager,
         allow_unlabeled_glow: bool = True,
         click_y_offset: int = 42,
-        device_decision: Any = None,
         max_candidates: int = 10,
         farm_mode: FarmMode = "metin",
     ) -> None:
@@ -602,11 +531,6 @@ class HybridMetinDetector:
         self.glow_profiles = list(glow_profiles)
         self.ocr = ocr
         self.device_mgr = device_mgr
-        self.device_decision = device_decision if device_decision is not None else device_mgr.select_device()
-        self.yolo = YoloMetinDetector(
-            model_path=yolo_model_path,
-            device=self.device_decision.yolo_device,
-        )
         self.allow_unlabeled_glow = bool(allow_unlabeled_glow)
         self.click_y_offset = int(click_y_offset)
         self.max_candidates = max(0, int(max_candidates))
@@ -772,7 +696,30 @@ class HybridMetinDetector:
         self,
         frame_bgr: np.ndarray,
         blacklist_points: Sequence[tuple[int, int]] = (),
-        blacklist_radius_px: int = 55,
+        blacklist_radius_px: int | None = None,
+        *,
+        ocr_deadline: float | None = None,
+    ) -> list[Detection]:
+        if frame_bgr is None or frame_bgr.size == 0 or frame_bgr.ndim != 3:
+            return []
+        height, width = frame_bgr.shape[:2]
+        max_pixels = self.device_mgr.profile.detection_pixels
+        if width * height <= max_pixels:
+            return self._detect_frame(frame_bgr, blacklist_points, blacklist_radius_px, ocr_deadline=ocr_deadline)
+
+        scale = math.sqrt(max_pixels / (width * height))
+        dw, dh = max(1, int(width * scale)), max(1, int(height * scale))
+        resized = cv2.resize(frame_bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+        points = [(round(x * dw / width), round(y * dh / height)) for x, y in blacklist_points]
+        radius = max(1, round(blacklist_radius_px * scale)) if blacklist_radius_px is not None else None
+        detections = self._detect_frame(resized, points, radius, ocr_deadline=ocr_deadline)
+        return [restore_client_coordinates(det, (dw, dh), (width, height)) for det in detections]
+
+    def _detect_frame(
+        self,
+        frame_bgr: np.ndarray,
+        blacklist_points: Sequence[tuple[int, int]] = (),
+        blacklist_radius_px: int | None = None,
         *,
         ocr_deadline: float | None = None,
     ) -> list[Detection]:
@@ -780,6 +727,8 @@ class HybridMetinDetector:
             return []
 
         height, width = frame_bgr.shape[:2]
+        if blacklist_radius_px is None:
+            blacklist_radius_px = max(1, round(55 * self.profile.layout_scale(width, height)))
         frame_hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
         exclusions = self.profile.resolved_exclusions(width, height)
         safe_x1, safe_y1, safe_x2, safe_y2 = self.profile.safe_playfield_rect(width, height)
@@ -839,7 +788,8 @@ class HybridMetinDetector:
 
             accepted, rule_priority, reject_reason = self.evaluate_ocr_label(eval_label, level, conf)
             click_x = max(safe_x1, min(safe_right, (x1 + x2) // 2))
-            click_y = max(safe_y1, min(safe_bottom, y2 + self.click_y_offset))
+            offset = round(self.click_y_offset * self.profile.layout_scale(width, height))
+            click_y = max(safe_y1, min(safe_bottom, y2 + offset))
             overlapping = [
                 (ex1, ey1, ex2, ey2)
                 for ex1, ey1, ex2, ey2 in exclusions
@@ -925,7 +875,11 @@ class HybridMetinDetector:
             yolo_exclusions = list(exclusions)
             if pbox is not None:
                 yolo_exclusions.append(pbox)
-            for det in self.yolo.detect(frame_bgr):
+            for box, score, label in self.device_mgr.predict(frame_bgr):
+                x1, y1, x2, y2 = box
+                det = Detection(box=box, click_point=((x1 + x2) // 2, (y1 + y2) // 2),
+                                source="yolo", label=label, level=None, confidence=score,
+                                score=score, rule_priority=None, accepted=True, reject_reason=None)
                 if any(_boxes_overlap(det.box, ex) for ex in yolo_exclusions):
                     continue
                 yx = max(safe_x1, min(safe_right, int(det.click_point[0])))

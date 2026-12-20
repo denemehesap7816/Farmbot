@@ -30,6 +30,7 @@ class FarmbotStorage:
         self.data_dir = Path(data_dir)
         self.dataset_dir = self.data_dir / "dataset"
         self.config_path = self.data_dir / "config.json"
+        self.machine_path = self.data_dir / "machine.json"
         self.db_path = self.data_dir / "farmbot.db"
 
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -174,7 +175,35 @@ class FarmbotStorage:
                 return AppConfig.default()
 
     def save_config(self, cfg: AppConfig) -> None:
-        payload = json.dumps(cfg.to_dict(), ensure_ascii=False, indent=2)
+        self._write_json(self.config_path, cfg.to_dict())
+
+    def load_machine_settings(self) -> dict[str, Any]:
+        from farmbot.vision.device import PROFILES
+
+        with self._lock:
+            try:
+                settings = json.loads(self.machine_path.read_text(encoding="utf-8"))
+                if not isinstance(settings, dict):
+                    raise ValueError("machine.json must contain an object")
+                if settings.get("profile", "auto") not in PROFILES:
+                    raise ValueError("Invalid performance profile")
+                if not isinstance(settings.get("roi_overrides", {}), dict):
+                    raise ValueError("Invalid local calibration")
+                return settings
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError) as exc:
+                logger.warning("Yerel ayarlar okunamadı: %s", exc)
+                return {}
+
+    def update_machine_settings(self, **changes: Any) -> None:
+        with self._lock:
+            settings = self.load_machine_settings()
+            settings.update(changes)
+            self._write_json(self.machine_path, settings)
+
+    def _write_json(self, destination: Path, data: dict[str, Any]) -> None:
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
         with self._lock:
             self.data_dir.mkdir(parents=True, exist_ok=True)
             tmp_path: Path | None = None
@@ -183,7 +212,7 @@ class FarmbotStorage:
                     mode="w",
                     encoding="utf-8",
                     dir=self.data_dir,
-                    prefix="config_",
+                    prefix=f"{destination.stem}_",
                     suffix=".tmp",
                     delete=False,
                 ) as tmp:
@@ -191,7 +220,7 @@ class FarmbotStorage:
                     tmp.write(payload)
                     tmp.flush()
                     os.fsync(tmp.fileno())
-                os.replace(tmp_path, self.config_path)
+                os.replace(tmp_path, destination)
             except Exception:
                 if tmp_path is not None and tmp_path.exists():
                     try:

@@ -123,8 +123,16 @@ def _get_user32() -> ctypes.WinDLL:
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
     user32.SendInput.restype = wintypes.UINT
-    user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
-    user32.MapVirtualKeyW.restype = wintypes.UINT
+    user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HANDLE]
+    user32.MapVirtualKeyExW.restype = wintypes.UINT
+    user32.GetForegroundWindow.argtypes = []
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+    user32.GetKeyboardLayout.restype = wintypes.HANDLE
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
     _USER32 = user32
@@ -139,8 +147,18 @@ class InputSender(Protocol):
     def key_up(self, key: str) -> None: ...
 
 
+def normalize_mouse_position(x: int, y: int, left: int, top: int, width: int, height: int) -> tuple[int, int]:
+    if not (0 <= x - left < width and 0 <= y - top < height):
+        raise SafetyBlockError("point outside virtual desktop")
+    return ((2 * (x - left) + 1) * 32768 // width,
+            (2 * (y - top) + 1) * 32768 // height)
+
+
 class Win32SendInputSender:
     """Win32 SendInput sender using virtual-desktop absolute coords and scan codes."""
+
+    def __init__(self) -> None:
+        self._pressed_scans: dict[int, int] = {}
 
     def _send(self, inp: _INPUT) -> None:
         user32 = _get_user32()
@@ -157,10 +175,9 @@ class Win32SendInputSender:
         vw = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
         vh = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
 
-        nx = round((screen_x - vx) * 65535 / max(1, vw - 1))
-        ny = round((screen_y - vy) * 65535 / max(1, vh - 1))
-        nx = max(0, min(65535, nx))
-        ny = max(0, min(65535, ny))
+        nx, ny = normalize_mouse_position(screen_x, screen_y, vx, vy, vw, vh)
+        if not user32.MonitorFromPoint(wintypes.POINT(screen_x, screen_y), 0):
+            raise SafetyBlockError("point outside connected monitors")
 
         inp = _INPUT(type=INPUT_MOUSE)
         inp.mi = _MOUSEINPUT(
@@ -192,7 +209,12 @@ class Win32SendInputSender:
     def _send_key(self, key: str, is_up: bool) -> None:
         user32 = _get_user32()
         vk = vk_code_for_key(key)
-        scan = int(user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC))
+        scan = self._pressed_scans.get(vk)
+        if scan is None:
+            foreground = user32.GetForegroundWindow()
+            thread_id = user32.GetWindowThreadProcessId(foreground, None) if foreground else 0
+            layout = user32.GetKeyboardLayout(thread_id)
+            scan = int(user32.MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC, layout))
         flags = 0
         w_vk = 0
         w_scan = scan
@@ -209,6 +231,10 @@ class Win32SendInputSender:
         inp = _INPUT(type=INPUT_KEYBOARD)
         inp.ki = _KEYBDINPUT(wVk=w_vk, wScan=w_scan, dwFlags=flags, time=0, dwExtraInfo=0)
         self._send(inp)
+        if is_up:
+            self._pressed_scans.pop(vk, None)
+        else:
+            self._pressed_scans[vk] = scan
 
     def key_down(self, key: str) -> None:
         self._send_key(key, is_up=False)
@@ -311,7 +337,7 @@ class GuardedInputController:
         safe, reason = self.is_point_safe(x, y, geom.width, geom.height)
         if not safe:
             raise SafetyBlockError(reason)
-        return (geom.client_x + int(x), geom.client_y + int(y))
+        return geom.client_to_screen(int(x), int(y))
 
     def click_client(self, x: int, y: int, button: MouseButton = "left") -> None:
         if button not in ("left", "right"):
