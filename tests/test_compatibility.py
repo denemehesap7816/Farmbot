@@ -11,7 +11,7 @@ import numpy as np
 from farmbot.calibration import default_alfa2_profile, resolve_roi
 from farmbot.capture import FrameCapture
 from farmbot.input_ctrl import GuardedInputController, normalize_mouse_position
-from farmbot.learning import export_learning
+from farmbot.learning import export_learning, group_similar_frames
 from farmbot.runner import BotRunner
 from farmbot.safety import DryRunViolationError, SafetyBlockError
 from farmbot.storage import FarmbotStorage
@@ -210,6 +210,13 @@ class HardwareTests(unittest.TestCase):
 
 
 class PortableDataTests(unittest.TestCase):
+    def test_similar_adjacent_frames_share_a_group(self):
+        thumb = np.full((32, 48), 80, dtype=np.int16)
+        fingerprints = {"a": (0, thumb), "b": (2**64 - 1, thumb + 8), "c": (0, thumb + 45)}
+        names = {key: f"sample_20261219_1200{index * 10:02d}_000000_0001.png"
+                 for index, key in enumerate(fingerprints)}
+        self.assertEqual(group_similar_frames(fingerprints, names), [["a", "b"], ["c"]])
+
     def test_export_moves_models_dataset_and_sqlite_without_machine_state(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

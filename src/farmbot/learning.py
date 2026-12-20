@@ -13,9 +13,63 @@ import tempfile
 from farmbot.config import AppConfig
 from farmbot.storage import FarmbotStorage
 
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 
-def export_dataset(storage: FarmbotStorage) -> Path:
+
+def frame_fingerprint(frame):
+    import cv2
+    from farmbot.capture import compute_dhash
+
+    height, width = frame.shape[:2]
+    playfield = frame[height // 8:height * 3 // 4, width // 8:width * 7 // 8]
+    if not playfield.size:
+        playfield = frame
+    thumb = cv2.resize(cv2.cvtColor(playfield, cv2.COLOR_BGR2GRAY), (48, 32), interpolation=cv2.INTER_AREA)
+    return compute_dhash(thumb), thumb.astype("int16")
+
+
+def group_similar_frames(fingerprints, names):
+    """Keep near-duplicate views and visually similar adjacent captures together."""
+    import numpy as np
+
+    keys = sorted(fingerprints)
+    parents = {key: key for key in keys}
+
+    def root(key):
+        while key != parents[key]:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    captured = {}
+    for key in keys:
+        try:
+            captured[key] = datetime.strptime(Path(names[key]).stem[7:29], "%Y%m%d_%H%M%S_%f")
+        except ValueError:
+            continue
+    for index, a in enumerate(keys):
+        hash_a, thumb_a = fingerprints[a]
+        for b in keys[:index]:
+            hash_b, thumb_b = fingerprints[b]
+            distance = (hash_a ^ hash_b).bit_count()
+            adjacent = a in captured and b in captured and abs((captured[a] - captured[b]).total_seconds()) <= 30
+            mean_delta = np.mean(np.abs(thumb_a - thumb_b))
+            if mean_delta <= 5 or (adjacent and mean_delta <= 11) or (distance <= 10 and mean_delta <= 12):
+                parents[root(a)] = root(b)
+    groups = {}
+    for key in keys:
+        groups.setdefault(root(key), []).append(key)
+    return list(groups.values())
+
+
+def export_dataset(
+    storage: FarmbotStorage, *, training_exposure: frozenset[str] = frozenset(),
+) -> Path:
+    import cv2
+    import numpy as np
+
     samples = {}
+    fingerprints = {}
     for review in storage.dataset_reviews():
         name = review["sample"]
         if Path(name).name != name:
@@ -28,6 +82,10 @@ def export_dataset(storage: FarmbotStorage) -> Path:
         if digest in samples and boxes != samples[digest][2]:
             raise ValueError(f"Aynı görüntünün etiketleri çakışıyor: {name}")
         samples[digest] = (storage.dataset_dir / name, review, boxes)
+        frame = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+        if frame is None or frame.shape[:2] != (review["height"], review["width"]):
+            raise ValueError(f"Onaylı görüntü çözümlenemedi: {name}")
+        fingerprints[digest] = frame_fingerprint(frame)
 
     classes = sorted({box[0] for _, _, boxes in samples.values() for box in boxes})
     if not classes:
@@ -37,15 +95,47 @@ def export_dataset(storage: FarmbotStorage) -> Path:
     destination = versions / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     counts = dict.fromkeys(("train", "val", "test"), 0)
     split_classes: dict[str, set[str]] = {split: set() for split in counts}
+    names = {digest: row[0].name for digest, row in samples.items()}
+    dataset_dir = storage.dataset_dir.resolve()
+    for path in sorted(dataset_dir.rglob("*")):
+        if (path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file()
+                or not path.resolve().is_relative_to(dataset_dir)):
+            continue
+        try:
+            image = path.read_bytes()
+        except OSError:
+            continue
+        digest = sha256(image).hexdigest()
+        if image and digest not in fingerprints:
+            decoded = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+            if decoded is not None and min(decoded.shape[:2]) >= 32:
+                fingerprints[digest] = frame_fingerprint(decoded)
+                names[digest] = path.name
+    groups = [
+        reviewed for group in group_similar_frames(fingerprints, names)
+        if (reviewed := [digest for digest in group if digest in samples])
+    ]
+    assignments = {}
+    negative_counts = dict.fromkeys(counts, 0)
+    targets = {"train": len(samples) * .70, "val": len(samples) * .15, "test": len(samples) * .15}
+    for group in sorted(groups, key=lambda items: (-len(items), items[0])):
+        negatives = sum(not samples[key][2] for key in group)
+        if training_exposure.intersection(group):
+            split = "train"
+        else:
+            split = min(counts, key=lambda name: (
+                negative_counts[name] / targets[name] if negatives else 0, counts[name] / targets[name],
+            ))
+        counts[split] += len(group)
+        negative_counts[split] += negatives
+        assignments.update(dict.fromkeys(group, split))
     with tempfile.TemporaryDirectory(dir=versions) as directory:
         root = Path(directory)
         for split in counts:
             (root / "images" / split).mkdir(parents=True)
             (root / "labels" / split).mkdir(parents=True)
         for digest, (path, review, boxes) in samples.items():
-            bucket = int(digest[:8], 16) % 100
-            split = "train" if bucket < 70 else ("val" if bucket < 85 else "test")
-            counts[split] += 1
+            split = assignments[digest]
             image = path.read_bytes()
             if sha256(image).hexdigest() != digest:
                 raise ValueError(f"Dışa aktarma sırasında görüntü değişti: {path.name}")
@@ -62,6 +152,9 @@ def export_dataset(storage: FarmbotStorage) -> Path:
             "counts": counts, "classes": classes, "ready_for_training": ready,
             "classes_by_split": {split: sorted(labels) for split, labels in split_classes.items()},
             "samples": {digest: row[0].name for digest, row in samples.items()},
+            "splits": assignments, "similarity_groups": groups,
+            "training_exposure": sorted(training_exposure),
+            "negative_counts": negative_counts,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         if ready:
             # JSON is a YAML subset, including paths and class names containing punctuation.
@@ -168,6 +261,8 @@ def train_reviewed_dataset(storage: FarmbotStorage, dataset: Path, epochs: int) 
         yaml = Path(temp) / "data.yaml"
         yaml.write_text(json.dumps(descriptor, ensure_ascii=False), encoding="utf-8")
         model = YOLO(str(weights), task="detect")
+        if list(model.names.values()) != manifest["classes"]:
+            raise ValueError("İncelenen etiketlerin sınıf sırası etkin modelle aynı olmalı.")
         model.add_callback("on_pretrain_routine_start", configure_threads)
         model.train(data=str(yaml), epochs=epochs, project=str(output), **plan)
         return Path(model.trainer.save_dir)
