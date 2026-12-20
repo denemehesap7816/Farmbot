@@ -357,9 +357,17 @@ class BotRunner:
         finally:
             self.capture.close()
 
+    def _tracking_clicked_approach(self) -> bool:
+        return self.fsm.state == BotState.VERIFY_TARGET or (
+            self.fsm.state == BotState.ATTACKING and self.fsm.reason == "approaching_no_damage"
+        )
+
     def _analyze(self, captured: CapturedFrame, capture_ms: float, blacklist: tuple, *, track: bool) -> AnalyzedFrame:
         start = time.perf_counter()
-        hud = self.hud_reader.read(captured.image_bgr, read_text=True)
+        hud = self.hud_reader.read(
+            captured.image_bgr, read_text=True,
+            coords_ocr_interval_sec=0.10 if track and self._tracking_clicked_approach() else None,
+        )
         ocr_ms = (time.perf_counter() - start) * 1000
         start = time.perf_counter()
         with self._analysis_lock:
@@ -658,12 +666,9 @@ class BotRunner:
 
         motion_score: float | None = None
         with self._fsm_lock:
+            clicked_approach = self._tracking_clicked_approach()
             tracking_movement = not self.dry_run and (
-                self.fsm.state in (BotState.SEARCH_PATROL, BotState.APPROACH_SELECT, BotState.VERIFY_TARGET)
-                or (
-                    self.fsm.state == BotState.ATTACKING
-                    and self.fsm.reason == "approaching_no_damage"
-                )
+                clicked_approach or self.fsm.state in (BotState.SEARCH_PATROL, BotState.APPROACH_SELECT)
             )
         if tracking_movement:
             motion_exclusions = list(exclusions)
@@ -677,7 +682,7 @@ class BotRunner:
             ):
                 self._motion_ref_thumb = thumb
                 self._motion_ref_ts = now
-            elif (now - self._motion_ref_ts) >= 0.35:
+            elif (now - self._motion_ref_ts) >= (0.10 if clicked_approach else 0.35):
                 motion_score = compute_world_motion_score(self._motion_ref_thumb, thumb, mask)
                 self._motion_ref_thumb = thumb
                 self._motion_ref_ts = now

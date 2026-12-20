@@ -20,6 +20,9 @@ _FAST_KILL_HP_THRESHOLD_PCT = 35.0
 _FAST_KILL_RECENT_DAMAGE_SEC = 2.5
 _TARGET_HUD_FLICKER_WINDOW_SEC = 0.25
 _MIN_HP_DROP_PCT = 0.5
+_CONTEST_SETTLE_SEC = 0.45
+_CONTEST_CHECK_SEC = 0.95
+_CONTEST_RECHECK_SEC = 3.0
 _STALL_LABEL_SEC = 2.2
 _VERIFY_FUZZY_THRESHOLD = 0.70
 _VERIFY_OCR_PLATE_FUZZY_THRESHOLD = 0.64
@@ -171,6 +174,8 @@ class FarmbotFSM:
         self._mismatch_frames: int = 0
         self._attack_mismatch_frames: int = 0
         self._active_target_meta: dict[str, Any] = {}
+        self._contest_check: tuple[float, float | None] | None = None
+        self._next_contest_check_at = 0.0
 
         self._attack_start_ts: float | None = None
         self._last_hp_drop_ts: float | None = None
@@ -244,6 +249,8 @@ class FarmbotFSM:
         if state != BotState.VERIFY_TARGET:
             self._mismatch_frames = 0
         if state != BotState.ATTACKING:
+            self._contest_check = None
+            self._next_contest_check_at = 0.0
             self._attack_mismatch_frames = 0
             self._target_missing_frames = 0
         if state != BotState.APPROACH_SELECT:
@@ -915,6 +922,7 @@ class FarmbotFSM:
         *,
         update_track: bool = False,
         frame_size: tuple[int, int] | None = None,
+        include_nearby_player: bool = False,
     ) -> Detection | None:
         tracked_pt = self._tracked_target_pt
         use_melee_anchor = self._ever_damaged and frame_size is not None
@@ -928,7 +936,7 @@ class FarmbotFSM:
         has_specific_label = self._has_specific_target_label(label)
         accepted = [
             d for d in detections
-            if d.accepted
+            if (d.accepted or (include_nearby_player and d.reject_reason == "nearby_player"))
             and not (d.source == "glow" and d.rule_priority is None)
             and not self._is_scouted_next_det(d)
             and (level is None or d.level is None or d.level == level)
@@ -998,6 +1006,59 @@ class FarmbotFSM:
                 )
                 else (frame_size[0] // 2, frame_size[1] // 2)
             )
+
+    def _check_contested_stone(
+        self, hud: HudSnapshot, detections: list[Detection], frame_size: tuple[int, int], now: float
+    ) -> StepReport | None:
+        if self._contest_check is None and (
+            now < self._next_contest_check_at
+            or not any(det.reject_reason == "nearby_player" for det in detections)
+        ):
+            return None
+        det = self._find_current_target_det(
+            detections, frame_size=frame_size, include_nearby_player=True
+        )
+        nearby = det is not None and det.reject_reason == "nearby_player"
+        _, label = parse_target_header(hud.target_raw_name)
+        active_label = self._active_target_meta.get("label", "")
+        hp = hud.target_hp_pct if (
+            hud.target_present and label and active_label
+            and fuzzy_matches_metin(label, active_label) >= _TARGET_IDENTITY_THRESHOLD
+        ) else None
+        if self._contest_check is None:
+            if not nearby or hp is None or getattr(self.combat, "is_buff_sequence_active", False):
+                return None
+            self.navigator.stop_movement()
+            self.combat.sync_attack_hold(False)
+            # A short backstep interrupts click-to-attack while keeping the selected HUD visible.
+            self.input_ctrl.tap_key("s", hold_sec=0.12)
+            self._contest_check = (now, None)
+            return self._report("check_contested_stone")
+
+        started, baseline = self._contest_check
+        if nearby and hp is not None:
+            if now - started < _CONTEST_SETTLE_SEC:
+                return self._report("check_contested_stone")
+            if baseline is not None and baseline - hp >= 1.5 and det is not None:
+                self.add_blacklist(det.click_point, now)
+                self._deselect(frame_size, hud=hud)
+                self._clear_attack_state()
+                return self._resume_search_after_detour(
+                    now, prefix="contested_stone", reason="contested_stone"
+                )
+            if now - started < _CONTEST_CHECK_SEC:
+                if baseline is None:
+                    self._contest_check = (started, hp)
+                return self._report("check_contested_stone")
+
+        self._contest_check = None
+        self._next_contest_check_at = now + _CONTEST_RECHECK_SEC
+        if hp is not None and det is not None:
+            self._reclick_target(det)
+            self.combat.sync_attack_hold(True)
+            self._last_hp_drop_ts = now
+            return self._report("resume_stone_attack")
+        return None
 
     def _hold_visible_target(
         self,
@@ -1083,21 +1144,11 @@ class FarmbotFSM:
         ):
             return None
 
-        cur_prio = (
-            self._pending_target.rule_priority
-            if self._pending_target is not None
-            and self._pending_target.rule_priority is not None
-            else 9999
-        )
-
         near_candidates = sorted(
             (
                 d
                 for d in accepted
-                if (
-                    self.config.farm_mode == "monster"
-                    or (d.rule_priority if d.rule_priority is not None else 9999) <= cur_prio
-                )
+                if (self.config.farm_mode == "monster" or self._is_point_close(d.click_point, frame_size))
                 and not (d.source == "glow" and d.rule_priority is None)
                 and d is not current_det
             ),
@@ -1122,9 +1173,21 @@ class FarmbotFSM:
             best.click_point[0] - tracked_pt[0],
             best.click_point[1] - tracked_pt[1],
         )
-        if sep >= solo_sep:
+        if sep >= solo_sep and math.hypot(tracked_pt[0] - cx, tracked_pt[1] - cy) - best_dist >= switch_margin:
             return best
         return None
+
+    def _switch_to_closer_target(
+        self, hud: HudSnapshot, detections: list[Detection], frame_size: tuple[int, int], now: float
+    ) -> StepReport | None:
+        closer = self._find_closer_target(detections, frame_size, now)
+        if closer is None:
+            return None
+        self._remember_deferred_target(detections, now)
+        self.combat.sync_attack_hold(False)
+        return self._report(
+            f"switch_closer:{self._click_candidate(closer, now, is_switch=True, prev_hud=hud)}"
+        )
 
     def _call_step_patrol(
         self,
@@ -1389,6 +1452,11 @@ class FarmbotFSM:
             return self._report(f"wait_{panel}_closed")
         self._closing_panel = None
 
+        if self.state == BotState.ATTACKING:
+            contest = self._check_contested_stone(hud, detections, frame_size, now)
+            if contest is not None:
+                return contest
+
         # Drain any queued non-blocking post-kill loot pulses on active states.
         tick_loot_fn = getattr(self.combat, "tick_loot", None)
         if callable(tick_loot_fn):
@@ -1535,6 +1603,9 @@ class FarmbotFSM:
                 )
                 point = fresh.click_point if fresh is not None else self._tracked_target_pt
                 if point is not None and not self._is_point_close(point, frame_size):
+                    switched = self._switch_to_closer_target(hud, detections, frame_size, now)
+                    if switched is not None:
+                        return switched
                     if self.navigator.approach_is_blocked(
                         hud.coords, motion_score, now, clicked_target=True
                     ) is True:
@@ -1565,11 +1636,14 @@ class FarmbotFSM:
                     not self._ever_damaged and self._tracked_target_pt is not None
                     and not self._is_point_close(self._tracked_target_pt, frame_size)
                     and not getattr(self.combat, "is_buff_sequence_active", False)
-                    and self.navigator.approach_is_blocked(
-                        hud.coords, motion_score, now, clicked_target=True
-                    )
                 ):
-                    return self._escape_blocked_approach(hud, frame_size, now)
+                    switched = self._switch_to_closer_target(hud, detections, frame_size, now)
+                    if switched is not None:
+                        return switched
+                    if self.navigator.approach_is_blocked(
+                        hud.coords, motion_score, now, clicked_target=True
+                    ):
+                        return self._escape_blocked_approach(hud, frame_size, now)
                 last_bar_hp = self._last_target_hp
                 last_seen = self._last_target_seen_ts
                 pending_action = self._hold_visible_target(cur_det, now, frame_size=frame_size)
@@ -1791,7 +1865,12 @@ class FarmbotFSM:
             approach_blocked = None
             if not self._ever_damaged:
                 pt = self._tracked_target_pt
-                if pt is not None and not self._is_point_close(pt, frame_size):
+                target_is_far = pt is not None and not self._is_point_close(pt, frame_size)
+                if target_is_far or self.config.farm_mode == "monster":
+                    switched = self._switch_to_closer_target(hud, detections, frame_size, now)
+                    if switched is not None:
+                        return switched
+                if target_is_far:
                     approach_blocked = self.navigator.approach_is_blocked(
                         hud.coords, motion_score, now, clicked_target=True
                     )
@@ -1799,14 +1878,6 @@ class FarmbotFSM:
                         return self._escape_blocked_approach(hud, frame_size, now)
                 else:
                     self.navigator.stop_movement()
-                if self.config.farm_mode == "monster":
-                    closer = self._find_closer_target(detections, frame_size, now)
-                    if closer is not None:
-                        self._remember_deferred_target(detections, now)
-                        self.combat.sync_attack_hold(False)
-                        return self._report(
-                            f"switch_closer:{self._click_candidate(closer, now, is_switch=True, prev_hud=hud)}"
-                        )
 
             attack_start = self._attack_start_ts if self._attack_start_ts is not None else now
             last_drop = self._last_hp_drop_ts if self._last_hp_drop_ts is not None else now

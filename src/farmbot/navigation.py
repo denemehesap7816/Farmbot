@@ -14,10 +14,10 @@ from farmbot.config import PatrolConfig
 _HEADING_ERR_THRESHOLD_RAD = math.radians(25.0)
 _MIN_MOVE_DELTA = 2.0
 _MIN_WORLD_MOTION = 3.0
-_CLICK_APPROACH_STUCK_SEC = 0.75
+_CLICK_APPROACH_STUCK_SEC = 0.20
 # shortcut: fixed progress thresholds, recalibrate if normal travel is flagged in live play.
-_CLICK_APPROACH_MIN_MOVE_DELTA = 5.0
-_CLICK_APPROACH_MIN_WORLD_MOTION = 4.5
+_CLICK_APPROACH_MIN_MOVE_DELTA = 2.0
+_CLICK_APPROACH_MIN_WORLD_MOTION = 1.5
 _RELOCATE_AFTER_SEC = 18.0
 _RELOCATE_SPRINT_SEC = 10.0
 _RELOCATE_TURNS: tuple[tuple[int, float], ...] = (
