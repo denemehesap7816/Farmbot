@@ -187,6 +187,7 @@ def default_alfa2_profile() -> CalibrationProfile:
         "skill_upgrade_btn": _make_roi("skill_upgrade_btn", "bottom_right", -106, -104, 102, 60),
         "death_dialog": _make_roi("death_dialog", "top_center", -350, 310, 700, 410),
         "captcha_region": _make_roi("captcha_region", "top_center", -350, 310, 700, 410),
+        "inventory_panel": _make_roi("inventory_panel", "top_right", -360, 125, 360, 445),
     }
 
     exclusion_names = (

@@ -68,6 +68,21 @@ def has_options_menu(text: str) -> bool:
     return sum(any(label in normalized for label in group) for group in entries) >= 2
 
 
+def dismissible_panel(text: str) -> str | None:
+    if has_options_menu(text):
+        return "options_menu"
+    lines = [normalize_tr(line) for line in text.splitlines()]
+    if any(re.search(r"\b(?:yukseltme esyalari|upgrade items)\b", line) for line in lines):
+        return "upgrade_panel"
+    if any(
+        re.match(r"^(?:envanter|inventory)\b", line)
+        and not any(warning in line for warning in _INVENTORY_FULL_KEYWORDS)
+        for line in lines
+    ):
+        return "inventory_panel"
+    return None
+
+
 _MIN_OCR_STD = 2.0
 
 
@@ -404,7 +419,7 @@ class HudReader:
 
         seen_boxes: set[Box] = set()
         candidates: list[tuple[str, np.ndarray]] = []
-        for region_name in ("death_dialog", "captcha_region"):
+        for region_name in ("death_dialog", "captcha_region", "inventory_panel"):
             box = self._box(region_name, width, height)
             if box is None or box in seen_boxes:
                 continue
@@ -428,9 +443,13 @@ class HudReader:
         parts: list[str] = []
         for region_name, crop in candidates:
             text = self._call_ocr(region_name, crop, scale=1, mode="auto")
+            if region_name == "inventory_panel" and dismissible_panel(text) not in (
+                "inventory_panel", "upgrade_panel"
+            ):
+                continue
             if text:
                 parts.append(text)
-        result = " ".join(parts).strip()
+        result = "\n".join(parts)
         self._last_modal_ocr_ts = now
         self._last_modal_text = result
         return result

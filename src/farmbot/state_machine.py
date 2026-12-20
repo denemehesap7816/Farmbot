@@ -10,7 +10,7 @@ from farmbot.combat import CombatController
 from farmbot.config import AppConfig
 from farmbot.navigation import SmartNavigator
 from farmbot.vision.detector import Detection
-from farmbot.vision.hud import HudSnapshot, has_options_menu
+from farmbot.vision.hud import HudSnapshot, dismissible_panel
 from farmbot.vision.ocr import fuzzy_matches_metin, match_target_pattern, parse_target_header
 
 _VERIFY_TIMEOUT_SEC = 2.5
@@ -155,7 +155,7 @@ class FarmbotFSM:
         self._blacklist: dict[tuple[int, int], float] = {}
         self._last_now: float | None = None
         self._last_candidate_wait: float | None = None
-        self._options_close_sent = False
+        self._closing_panel: str | None = None
         self._zero_hp_since: float | None = None
         self._critical_hp_since: float | None = None
 
@@ -1374,19 +1374,20 @@ class FarmbotFSM:
             self.set_state(BotState.PAUSED_SAFETY, reason=safety_reason)
             return self._report(planned_action="pause_safety")
 
-        if has_options_menu(hud.modal_text):
+        panel = dismissible_panel(hud.modal_text)
+        if panel is not None:
             self.navigator.stop_movement()
             self.combat.sync_attack_hold(False)
             if self._last_hp_drop_ts is not None:
                 self._last_hp_drop_ts = now
             if self.state == BotState.VERIFY_TARGET:
                 self._verify_deadline = now + _VERIFY_TIMEOUT_SEC
-            if not self._options_close_sent:
+            if self._closing_panel != panel:
                 self.input_ctrl.tap_key("esc")
-                self._options_close_sent = True
-                return self._report("close_options_menu")
-            return self._report("wait_options_menu_closed")
-        self._options_close_sent = False
+                self._closing_panel = panel
+                return self._report(f"close_{panel}")
+            return self._report(f"wait_{panel}_closed")
+        self._closing_panel = None
 
         # Drain any queued non-blocking post-kill loot pulses on active states.
         tick_loot_fn = getattr(self.combat, "tick_loot", None)
