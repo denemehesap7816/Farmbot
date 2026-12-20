@@ -14,6 +14,7 @@ from farmbot.vision.hud import HudSnapshot, dismissible_panel
 from farmbot.vision.ocr import fuzzy_matches_metin, match_target_pattern, parse_target_header
 
 _VERIFY_TIMEOUT_SEC = 2.5
+_CLICK_APPROACH_STUCK_SEC = 0.75
 _LOOT_DURATION_SEC = 0.0
 _KILL_HP_THRESHOLD_PCT = 15.0
 _FAST_KILL_HP_THRESHOLD_PCT = 35.0
@@ -1533,9 +1534,13 @@ class FarmbotFSM:
                 fresh = self._find_current_target_det(
                     detections, update_track=True, frame_size=frame_size
                 )
-                if fresh is not None and not self._is_point_close(fresh.click_point, frame_size):
-                    if self.navigator.approach_is_blocked(hud.coords, motion_score, now) is True:
+                point = fresh.click_point if fresh is not None else self._tracked_target_pt
+                if point is not None and not self._is_point_close(point, frame_size):
+                    if self.navigator.approach_is_blocked(
+                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                    ) is True:
                         return self._escape_blocked_approach(hud, frame_size, now)
+                if fresh is not None and not self._is_point_close(fresh.click_point, frame_size):
                     if (
                         self._verify_deadline is not None
                         and now < self._verify_deadline + self.config.patrol.patrol_stuck_sec
@@ -1558,10 +1563,12 @@ class FarmbotFSM:
             )
             if not hud.target_present:
                 if (
-                    not self._ever_damaged and cur_det is not None
-                    and not self._is_point_close(cur_det.click_point, frame_size)
+                    not self._ever_damaged and self._tracked_target_pt is not None
+                    and not self._is_point_close(self._tracked_target_pt, frame_size)
                     and not getattr(self.combat, "is_buff_sequence_active", False)
-                    and self.navigator.approach_is_blocked(hud.coords, motion_score, now)
+                    and self.navigator.approach_is_blocked(
+                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                    )
                 ):
                     return self._escape_blocked_approach(hud, frame_size, now)
                 last_bar_hp = self._last_target_hp
@@ -1786,7 +1793,9 @@ class FarmbotFSM:
             if not self._ever_damaged:
                 pt = self._tracked_target_pt
                 if pt is not None and not self._is_point_close(pt, frame_size):
-                    approach_blocked = self.navigator.approach_is_blocked(hud.coords, motion_score, now)
+                    approach_blocked = self.navigator.approach_is_blocked(
+                        hud.coords, motion_score, now, max_stuck_sec=_CLICK_APPROACH_STUCK_SEC
+                    )
                     if approach_blocked:
                         return self._escape_blocked_approach(hud, frame_size, now)
                 else:

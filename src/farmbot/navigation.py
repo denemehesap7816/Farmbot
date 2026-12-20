@@ -845,12 +845,17 @@ class SmartNavigator:
         coords: tuple[int, int] | None,
         motion_score: float | None,
         now: float,
+        *,
+        max_stuck_sec: float | None = None,
     ) -> tuple[bool, float | None]:
         """Track movement from coords and/or visual world motion.
 
         Returns (is_stuck, heading_rad_if_updated).
         """
         heading_update: float | None = None
+        stuck_limit = float(self.config.patrol_stuck_sec)
+        if max_stuck_sec is not None:
+            stuck_limit = min(stuck_limit, max_stuck_sec)
         can_reset_stuck = (
             self._escape_clear_until <= 0.0
             or now >= self._escape_clear_until + _ESCAPE_STUCK_RESET_GRACE_SEC
@@ -883,7 +888,6 @@ class SmartNavigator:
             elif self._last_visual_move_at is None:
                 self._last_visual_move_at = now
 
-            stuck_limit = float(self.config.patrol_stuck_sec)
             if self._last_move_at is not None and (now - self._last_move_at) >= stuck_limit:
                 return (True, None)
             return (False, None)
@@ -903,12 +907,13 @@ class SmartNavigator:
         if self._last_visual_move_at is None:
             self._last_visual_move_at = now
             return (False, None)
-        if (now - self._last_visual_move_at) >= float(self.config.patrol_stuck_sec):
+        if (now - self._last_visual_move_at) >= stuck_limit:
             return (True, None)
         return (False, None)
 
     def approach_is_blocked(
-        self, coords: tuple[int, int] | None, motion_score: float | None, now: float
+        self, coords: tuple[int, int] | None, motion_score: float | None, now: float,
+        *, max_stuck_sec: float | None = None,
     ) -> bool | None:
         """Return None when there is no recent movement evidence."""
         coords = self._filter_coords(coords, now)
@@ -920,7 +925,9 @@ class SmartNavigator:
             self._last_visual_move_at = None
             return None
         self._last_approach_sample_at = now
-        blocked, _ = self._update_motion_and_check_stuck(coords, motion_score, now)
+        blocked, _ = self._update_motion_and_check_stuck(
+            coords, motion_score, now, max_stuck_sec=max_stuck_sec
+        )
         return blocked
 
     def _handle_stuck(self, now: float) -> NavStep:
