@@ -502,8 +502,6 @@ class HudReader:
         frame_bgr: np.ndarray | None,
         read_text: bool = True,
         now: float | None = None,
-        *,
-        coords_ocr_interval_sec: float | None = None,
     ) -> HudSnapshot:
         if (
             frame_bgr is None
@@ -634,11 +632,10 @@ class HudReader:
             if coords_box is not None:
                 coords_crop = _crop_box(frame_bgr, coords_box)
                 if self._has_visual_content(coords_crop):
-                    interval = self.coords_ocr_interval_sec if coords_ocr_interval_sec is None else coords_ocr_interval_sec
                     if (
-                        interval > 0.0
+                        self.coords_ocr_interval_sec > 0.0
                         and self._last_coords_ocr_ts is not None
-                        and (ts - self._last_coords_ocr_ts) < interval
+                        and (ts - self._last_coords_ocr_ts) < self.coords_ocr_interval_sec
                     ):
                         coords = self._last_coords
                     else:

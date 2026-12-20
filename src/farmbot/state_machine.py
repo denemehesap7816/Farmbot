@@ -14,7 +14,6 @@ from farmbot.vision.hud import HudSnapshot, dismissible_panel
 from farmbot.vision.ocr import fuzzy_matches_metin, match_target_pattern, parse_target_header
 
 _VERIFY_TIMEOUT_SEC = 2.5
-_VERIFY_CLOSE_RECLICK_SEC = 0.45
 _LOOT_DURATION_SEC = 0.0
 _KILL_HP_THRESHOLD_PCT = 15.0
 _FAST_KILL_HP_THRESHOLD_PCT = 35.0
@@ -169,7 +168,6 @@ class FarmbotFSM:
         self._switch_prev_sig: tuple[str, float | None] | None = None
         self._switch_grace_until: float = 0.0
         self._verify_deadline: float | None = None
-        self._verify_close_retried = False
         self._mismatch_frames: int = 0
         self._attack_mismatch_frames: int = 0
         self._active_target_meta: dict[str, Any] = {}
@@ -203,6 +201,7 @@ class FarmbotFSM:
         self._approach_last_pt: tuple[int, int] | None = None
         self._approach_from_verify_retry: bool = False
         self._verify_approach_retried: bool = False
+        self._approach_escape_count: int = 0
 
     def _clear_approach_state(self) -> None:
         self._approach_target = None
@@ -426,13 +425,9 @@ class FarmbotFSM:
         return accepted[0]
 
     def _wait_for_candidate(self, detections: list[Detection], now: float) -> bool:
-        tentative = [det for det in detections if det.reject_reason == "awaiting_second_frame"]
-        if any(self._is_point_close(det.click_point, self._last_frame_size) for det in tentative):
-            self.navigator.stop_movement()
-            return True
         if self._last_candidate_wait is not None and now - self._last_candidate_wait < 0.5:
             return False
-        if tentative:
+        if any(det.reject_reason == "awaiting_second_frame" for det in detections):
             self._last_candidate_wait = now
             self.navigator.stop_movement()
             return True
@@ -475,7 +470,6 @@ class FarmbotFSM:
         self._mismatch_frames = 0
         self._attack_mismatch_frames = 0
         self.input_ctrl.click_client(x, y)
-        self._verify_close_retried = False
         self._verify_deadline = now + _VERIFY_TIMEOUT_SEC
         self.set_state(
             BotState.VERIFY_TARGET,
@@ -735,13 +729,45 @@ class FarmbotFSM:
         action = self._call_steer_toward(det.click_point, frame_size, now)
         return f"approach({int(det.click_point[0])},{int(det.click_point[1])}) [{det.label}]:{action}"
 
+    def _perform_obstacle_escape(
+        self,
+        now: float,
+        *,
+        strafe: bool = True,
+    ) -> str:
+        attempt = self._approach_escape_count
+        self._approach_escape_count += 1
+        turn_dir = "left" if (attempt % 2 == 0) else "right"
+        sidestep_key = "a" if turn_dir == "left" else "d"
+        back_hold = 0.70 if (attempt % 2 == 0) else 0.90
+        strafe_hold = (0.35 if (attempt % 2 == 0) else 0.45) if strafe else 0.0
+        turn_hold = 0.90 if (attempt % 2 == 0) else 1.05
+        run_hold = 0.65 if (attempt % 2 == 0) else 0.80
+        self.input_ctrl.tap_key("s", hold_sec=back_hold)
+        if strafe and strafe_hold > 0.0:
+            self.input_ctrl.tap_key(sidestep_key, hold_sec=strafe_hold)
+        self._turn_camera(turn_dir, turn_hold, now)
+        self.input_ctrl.tap_key("w", hold_sec=run_hold)
+        note_fn = getattr(self.navigator, "note_obstacle_escape", None)
+        if callable(note_fn):
+            try:
+                note_fn(
+                    now,
+                    turn_dir,
+                    back_hold + strafe_hold + turn_hold + run_hold,
+                    2.0,
+                )
+            except TypeError:
+                pass
+        return turn_dir
+
     def _escape_blocked_walk_approach(self, hud: HudSnapshot, now: float) -> StepReport:
         self.stuck_count += 1
         if self._approach_last_pt is not None:
             self.add_blacklist(self._approach_last_pt, now)
         self._verify_approach_retried = False
         self.navigator.stop_movement()
-        escape_dir = self.navigator.escape_obstacle(now)
+        escape_dir = self._perform_obstacle_escape(now, strafe=True)
         self._mark_route_detour()
         self._quick_reset_sweep(steps_override=1, turn_dir=escape_dir)
         self.set_state(BotState.SEARCH_CAMERA, reason="approach_blocked")
@@ -982,10 +1008,7 @@ class FarmbotFSM:
         last_seen = self._last_target_seen_ts
         if (
             det is None or self._last_target_hp == 0.0 or last_seen is None
-            or (
-                (now - last_seen) >= self.config.combat.stuck_sec
-                and not (self.config.farm_mode == "metin" and self._ever_damaged)
-            )
+            or (now - last_seen) >= self.config.combat.stuck_sec
         ):
             return None
         eff_fs = frame_size if frame_size is not None else self._last_frame_size
@@ -1011,7 +1034,7 @@ class FarmbotFSM:
         self.combat.sync_attack_hold(False)
         self._deselect(frame_size, hud=hud)
         self.navigator.stop_movement()
-        escape_dir = self.navigator.escape_obstacle(now)
+        escape_dir = self._perform_obstacle_escape(now, strafe=True)
         self._clear_attack_state()
         self._verify_approach_retried = False
         self._verify_deadline = None
@@ -1484,9 +1507,6 @@ class FarmbotFSM:
 
             last_seen = self._approach_last_seen_at if self._approach_last_seen_at is not None else started
             if (now - last_seen) < _APPROACH_LOST_GRACE_SEC and (now - started) < _APPROACH_MAX_SEC:
-                if self.config.farm_mode == "metin":
-                    self.navigator.stop_movement()
-                    return self._report("approach_wait_visible")
                 if self.navigator.approach_is_blocked(hud.coords, motion_score, now) is True:
                     return self._escape_blocked_walk_approach(hud, now)
                 self._call_steer_toward((frame_size[0] // 2, frame_size[1] // 2), frame_size, now)
@@ -1513,24 +1533,6 @@ class FarmbotFSM:
                 fresh = self._find_current_target_det(
                     detections, update_track=True, frame_size=frame_size
                 )
-                pending = self._pending_target
-                if (
-                    self.config.farm_mode == "metin"
-                    and not self._verify_close_retried and self._verify_deadline is not None
-                    and self._verify_deadline - _VERIFY_TIMEOUT_SEC + _VERIFY_CLOSE_RECLICK_SEC
-                    <= now < self._verify_deadline
-                    and fresh is not None and pending is not None
-                    and self._is_point_close(fresh.click_point, frame_size)
-                    and (
-                        self._has_specific_target_label(pending.label)
-                        or (pending.track_id is not None and pending.track_id == fresh.track_id)
-                    )
-                ):
-                    self.navigator.stop_movement()
-                    self._reclick_target(fresh)
-                    self._verify_close_retried = True
-                    self._verify_deadline = max(self._verify_deadline, now + _VERIFY_CLOSE_RECLICK_SEC)
-                    return self._report("verify_reclick_same_metin")
                 point = fresh.click_point if fresh is not None else self._tracked_target_pt
                 if point is not None and not self._is_point_close(point, frame_size):
                     if self.navigator.approach_is_blocked(
@@ -1554,7 +1556,6 @@ class FarmbotFSM:
                         )
             return self._report(self._verify_target(hud, frame_size, now))
 
-        locked_metin = self.config.farm_mode == "metin" and self._ever_damaged
         if self.state == BotState.ATTACKING:
             cur_det = self._find_current_target_det(
                 detections, update_track=True, frame_size=frame_size
@@ -1593,15 +1594,13 @@ class FarmbotFSM:
                 )
                 is_kill = (cur_det is None or last_bar_hp == 0.0) and best_hp is not None and (
                     best_hp <= _KILL_HP_THRESHOLD_PCT
-                    or (not locked_metin and recent_damage and best_hp <= _FAST_KILL_HP_THRESHOLD_PCT)
+                    or (recent_damage and best_hp <= _FAST_KILL_HP_THRESHOLD_PCT)
                 )
-                if locked_metin and not is_kill:
-                    self._reclick_after_buff = True
-                    return self._report("wait_locked_metin")
                 self._clear_attack_state()
 
                 if is_kill:
                     self.kills += 1
+                    self._approach_escape_count = 0
                     self._consecutive_losses = 0
                     self.combat.on_kill(now)
                     post_delay = float(self.config.combat.loot_post_kill_delay_sec)
@@ -1659,16 +1658,11 @@ class FarmbotFSM:
                         self._attack_mismatch_frames += 1
                         if self._attack_mismatch_frames < _ATTACK_MISMATCH_CONFIRM_FRAMES:
                             return self._report("confirm_attack_target")
-                        if locked_metin:
-                            self.combat.sync_attack_hold(False)
-                            self._reclick_after_buff = True
                         pending_action = self._hold_visible_target(
                             cur_det, now, frame_size=frame_size
                         )
                         if pending_action is not None:
                             return self._report(pending_action)
-                        if locked_metin:
-                            return self._report("wait_locked_metin")
                         target_meta = dict(self._active_target_meta)
                         self.combat.sync_attack_hold(False)
                         self._deselect(frame_size, hud=hud)
@@ -1791,7 +1785,6 @@ class FarmbotFSM:
                     )
                 ):
                     self._reclick_target(cur_det)
-                    self._last_reengage_at = now
                     actions.append("reclick_after_buff")
                 self.combat.sync_attack_hold(True)
 
@@ -1949,9 +1942,8 @@ class FarmbotFSM:
                     self.set_state(BotState.PAUSED_SAFETY, reason="potion_depleted")
                     return self._report("pause_safety")
 
-            if not locked_metin:
-                self._stuck_retries += 1
-            if not locked_metin and self._stuck_retries <= _MAX_STUCK_RETRIES:
+            self._stuck_retries += 1
+            if self._stuck_retries <= _MAX_STUCK_RETRIES:
                 self.combat.sync_attack_hold(False)
                 fresh = self._find_current_target_det(detections, frame_size=frame_size)
                 sidestep_key = "a" if (self._stuck_retries % 2 == 1) else "d"
@@ -1981,12 +1973,8 @@ class FarmbotFSM:
                 self.set_state(BotState.ATTACKING, reason=f"stuck_retry_{self._stuck_retries}")
                 return self._report(f"recover_stuck_retry_{self._stuck_retries}")
 
-            # Give a nearby target a few extra attempts before starting another search.
-            if (
-                not locked_metin
-                and hud.target_present
-                and self._close_recover_attempts < _MAX_CLOSE_RECOVER_ATTEMPTS
-            ):
+            # Before giving up on a selected stone, never abandon it if it is still right next to us.
+            if hud.target_present and self._close_recover_attempts < _MAX_CLOSE_RECOVER_ATTEMPTS:
                 cur_det = self._find_current_target_det(detections, frame_size=frame_size)
                 if cur_det is not None and self._is_point_close(cur_det.click_point, frame_size):
                     self.combat.sync_attack_hold(False)
@@ -2004,22 +1992,12 @@ class FarmbotFSM:
                     self.set_state(BotState.ATTACKING, reason="close_target_reengage")
                     return self._report("recover_close_reengage")
 
-            if locked_metin:
-                self.combat.sync_attack_hold(False)
-                self.navigator.stop_movement()
-                self.navigator.escape_obstacle(now)
-                self._reclick_after_buff = True
-                self._last_hp_drop_ts = now
-                self.set_state(BotState.ATTACKING, reason="recover_locked_metin")
-                return self._report("recover_locked_metin")
-
             self.combat.sync_attack_hold(False)
             if self._pending_target is not None:
                 self.add_blacklist(self._pending_target.click_point, now)
             self._deselect(frame_size, hud=hud)
             # Clear any obstacle in front before starting a new search sweep.
-            self.navigator.stop_movement()
-            escape_dir = self.navigator.escape_obstacle(now)
+            escape_dir = self._perform_obstacle_escape(now, strafe=False)
             self._clear_attack_state()
             self._stuck_retries = 0
             self._mark_route_detour()
