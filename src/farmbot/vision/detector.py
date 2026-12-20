@@ -74,15 +74,6 @@ def _point_in_any_box(pt: tuple[int, int], boxes: Sequence[Box]) -> bool:
     return any(ex1 <= px < ex2 and ey1 <= py < ey2 for ex1, ey1, ex2, ey2 in boxes)
 
 
-def _is_distant_stone(det: Detection, height: int) -> bool:
-    # shortcut: screen position and stone size estimate distance, until calibrated depth is available.
-    return det.click_point[1] < height * 0.34 or (
-        det.source != "ocr_plate"
-        and det.click_point[1] < height * 0.45
-        and det.box[3] - det.box[1] < height * 0.032
-    )
-
-
 def _apply_exclusions_to_mask(mask: np.ndarray, exclusions: Sequence[Box]) -> None:
     if not exclusions:
         return
@@ -715,7 +706,7 @@ class HybridMetinDetector:
             )
         return merged
 
-    def _fuse_plates_with_glows(self, detections: list[Detection], height: int) -> list[Detection]:
+    def _fuse_plates_with_glows(self, detections: list[Detection]) -> list[Detection]:
         """Pair accepted ocr_plate detections with accepted glow stones directly below them."""
         plate_indices = [
             i for i, d in enumerate(detections) if d.source == "ocr_plate" and d.accepted
@@ -755,7 +746,6 @@ class HybridMetinDetector:
                 used_glows.add(best_g_idx)
                 glow = detections[best_g_idx]
                 gx1, gy1, gx2, gy2 = glow.box
-                distant = _is_distant_stone(glow, height)
                 replacements[p_idx] = Detection(
                     box=(min(px1, gx1), min(py1, gy1), max(px2, gx2), max(py2, gy2)),
                     click_point=glow.click_point,
@@ -765,8 +755,8 @@ class HybridMetinDetector:
                     confidence=round(max(plate.confidence, glow.confidence), 4),
                     score=round(min(1.0, max(plate.score, glow.score) + 0.1), 4),
                     rule_priority=plate.rule_priority,
-                    accepted=not distant,
-                    reject_reason="distant_perspective" if distant else None,
+                    accepted=True,
+                    reject_reason=None,
                 )
 
         if not used_glows:
@@ -961,7 +951,7 @@ class HybridMetinDetector:
                 candidates.append(det)
 
         # 3b. Spatial ocr_plate <-> glow fusion (nameplate label + stone-body click point)
-        candidates = self._fuse_plates_with_glows(candidates, height)
+        candidates = self._fuse_plates_with_glows(candidates)
 
         # 4. Merge overlapping detections (IoU >= 0.45)
         merged = self._merge_detections(candidates)
@@ -975,15 +965,6 @@ class HybridMetinDetector:
                     and safe_y1 <= det.click_point[1] < safe_y2
                 )
             )
-            else det
-            for det in merged
-        ]
-
-        merged = [
-            replace(det, accepted=False, reject_reason="distant_perspective")
-            if det.accepted
-            and (self.farm_mode == "metin" or "metin" in det.label.casefold())
-            and _is_distant_stone(det, height)
             else det
             for det in merged
         ]
