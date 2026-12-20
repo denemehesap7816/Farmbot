@@ -956,19 +956,6 @@ class HybridMetinDetector:
         # 4. Merge overlapping detections (IoU >= 0.45)
         merged = self._merge_detections(candidates)
 
-        merged = [
-            replace(det, accepted=False, reject_reason="click_in_exclusion")
-            if det.accepted and (
-                _point_in_any_box(det.click_point, exclusions)
-                or not (
-                    safe_x1 <= det.click_point[0] < safe_x2
-                    and safe_y1 <= det.click_point[1] < safe_y2
-                )
-            )
-            else det
-            for det in merged
-        ]
-
         if any(det.accepted and (self.farm_mode == "metin" or "metin" in det.label.casefold()) for det in merged):
             players = _find_player_nameplates(frame_hsv, [*exclusions, *([pbox] if pbox else [])])
             # shortcut: close player nameplates imply contested stones, until attack ownership is visible.
@@ -988,11 +975,26 @@ class HybridMetinDetector:
                 for det in merged
             ]
 
+        # 4b. Reject accepted targets whose final click point hits UI exclusions or leaves safe playfield
+        merged = [
+            replace(det, accepted=False, reject_reason="click_in_exclusion")
+            if det.accepted
+            and (
+                _point_in_any_box(det.click_point, exclusions)
+                or not (
+                    safe_x1 <= det.click_point[0] < safe_x2
+                    and safe_y1 <= det.click_point[1] < safe_y2
+                )
+            )
+            else det
+            for det in merged
+        ]
+
         # 5. Blacklist proximity check
         if blacklist_points:
             checked: list[Detection] = []
             for det in merged:
-                if det.accepted or det.reject_reason == "nearby_player":
+                if det.accepted:
                     dx_hit = any(
                         math.hypot(det.click_point[0] - bx, det.click_point[1] - by)
                         <= blacklist_radius_px
