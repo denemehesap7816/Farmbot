@@ -316,6 +316,16 @@ class SmartNavigator:
         self._heading_measure_after = 0.0
         self._heading_anchor_coords = None
 
+    def escape_obstacle(
+        self, now: float, *, back_hold: float = 2.5, turn_hold: float = 0.9,
+        clearance_sec: float = 2.0,
+    ) -> Literal["right"]:
+        self.input_ctrl.tap_key("s", hold_sec=back_hold)
+        self.input_ctrl.tap_key("d", hold_sec=0.65)
+        self.turn_camera("right", turn_hold, now)
+        self.note_obstacle_escape(now, "right", back_hold + 0.65 + turn_hold, clearance_sec)
+        return "right"
+
     def _on_input_released(self) -> None:
         self._holding_walk = False
         self._active_walk_key = None
@@ -942,35 +952,10 @@ class SmartNavigator:
         saved_coords = self._last_move_coords
         self.stop_movement()
         self._last_move_coords = saved_coords
-        attempt = self._stuck_attempts
-        sidestep_key = "a" if (attempt % 2 == 0) else "d"
-        turn_dir: Literal["left", "right"] = "left" if sidestep_key == "a" else "right"
-        if attempt == 0:
-            back_hold, strafe_hold, turn_hold, run_hold, clearance_sec = (
-                0.70,
-                0.35,
-                0.90,
-                0.65,
-                2.0,
-            )
+        if self._stuck_attempts == 0:
+            self.escape_obstacle(now)
         else:
-            back_hold, strafe_hold, turn_hold, run_hold, clearance_sec = (
-                0.95,
-                0.50,
-                1.10,
-                0.85,
-                2.8,
-            )
-        self.input_ctrl.tap_key("s", hold_sec=back_hold)
-        self.input_ctrl.tap_key(sidestep_key, hold_sec=strafe_hold)
-        self.turn_camera(turn_dir, turn_hold, now)
-        self.input_ctrl.tap_key("w", hold_sec=run_hold)
-        self.note_obstacle_escape(
-            now,
-            turn_dir,
-            back_hold + strafe_hold + turn_hold + run_hold,
-            clearance_sec=clearance_sec,
-        )
+            self.escape_obstacle(now, back_hold=2.75, turn_hold=1.10, clearance_sec=2.8)
         if self._reentry_point is not None:
             self._reentry_point = None
         self._stuck_attempts += 1
@@ -1000,43 +985,12 @@ class SmartNavigator:
         self.stop_movement()
         self._last_move_coords = saved_coords
         level = self._roam_stuck_count
-        sidestep_key = "a" if (level % 2 == 0) else "d"
-        turn_dir: Literal["left", "right"] = "left" if sidestep_key == "a" else "right"
         if level == 0:
-            back_hold, strafe_hold, turn_hold, run_hold, clearance_sec = (
-                0.70,
-                0.35,
-                0.90,
-                0.60,
-                2.0,
-            )
+            self.escape_obstacle(now)
         elif level == 1:
-            back_hold, strafe_hold, turn_hold, run_hold, clearance_sec = (
-                0.95,
-                0.50,
-                1.10,
-                0.80,
-                2.6,
-            )
+            self.escape_obstacle(now, back_hold=2.75, turn_hold=1.10, clearance_sec=2.6)
         else:
-            # Deep trap / dead-end wall: back well out and turn ~180 degrees away.
-            back_hold, strafe_hold, turn_hold, run_hold, clearance_sec = (
-                1.15,
-                0.60,
-                1.30,
-                1.00,
-                3.2,
-            )
-        self.input_ctrl.tap_key("s", hold_sec=back_hold)
-        self.input_ctrl.tap_key(sidestep_key, hold_sec=strafe_hold)
-        self.turn_camera(turn_dir, turn_hold, now)
-        self.input_ctrl.tap_key("w", hold_sec=run_hold)
-        self.note_obstacle_escape(
-            now,
-            turn_dir,
-            back_hold + strafe_hold + turn_hold + run_hold,
-            clearance_sec=clearance_sec,
-        )
+            self.escape_obstacle(now, back_hold=3.0, turn_hold=1.30, clearance_sec=3.2)
         self._roam_stuck_count += 1
         self._roam_turn_dir = -self._roam_turn_dir
         self._relocating = False

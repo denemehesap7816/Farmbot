@@ -201,7 +201,6 @@ class FarmbotFSM:
         self._approach_last_pt: tuple[int, int] | None = None
         self._approach_from_verify_retry: bool = False
         self._verify_approach_retried: bool = False
-        self._approach_escape_count: int = 0
 
     def _clear_approach_state(self) -> None:
         self._approach_target = None
@@ -729,45 +728,13 @@ class FarmbotFSM:
         action = self._call_steer_toward(det.click_point, frame_size, now)
         return f"approach({int(det.click_point[0])},{int(det.click_point[1])}) [{det.label}]:{action}"
 
-    def _perform_obstacle_escape(
-        self,
-        now: float,
-        *,
-        strafe: bool = True,
-    ) -> str:
-        attempt = self._approach_escape_count
-        self._approach_escape_count += 1
-        turn_dir = "left" if (attempt % 2 == 0) else "right"
-        sidestep_key = "a" if turn_dir == "left" else "d"
-        back_hold = 0.70 if (attempt % 2 == 0) else 0.90
-        strafe_hold = (0.35 if (attempt % 2 == 0) else 0.45) if strafe else 0.0
-        turn_hold = 0.90 if (attempt % 2 == 0) else 1.05
-        run_hold = 0.65 if (attempt % 2 == 0) else 0.80
-        self.input_ctrl.tap_key("s", hold_sec=back_hold)
-        if strafe and strafe_hold > 0.0:
-            self.input_ctrl.tap_key(sidestep_key, hold_sec=strafe_hold)
-        self._turn_camera(turn_dir, turn_hold, now)
-        self.input_ctrl.tap_key("w", hold_sec=run_hold)
-        note_fn = getattr(self.navigator, "note_obstacle_escape", None)
-        if callable(note_fn):
-            try:
-                note_fn(
-                    now,
-                    turn_dir,
-                    back_hold + strafe_hold + turn_hold + run_hold,
-                    2.0,
-                )
-            except TypeError:
-                pass
-        return turn_dir
-
     def _escape_blocked_walk_approach(self, hud: HudSnapshot, now: float) -> StepReport:
         self.stuck_count += 1
         if self._approach_last_pt is not None:
             self.add_blacklist(self._approach_last_pt, now)
         self._verify_approach_retried = False
         self.navigator.stop_movement()
-        escape_dir = self._perform_obstacle_escape(now, strafe=True)
+        escape_dir = self.navigator.escape_obstacle(now)
         self._mark_route_detour()
         self._quick_reset_sweep(steps_override=1, turn_dir=escape_dir)
         self.set_state(BotState.SEARCH_CAMERA, reason="approach_blocked")
@@ -1034,7 +1001,7 @@ class FarmbotFSM:
         self.combat.sync_attack_hold(False)
         self._deselect(frame_size, hud=hud)
         self.navigator.stop_movement()
-        escape_dir = self._perform_obstacle_escape(now, strafe=True)
+        escape_dir = self.navigator.escape_obstacle(now)
         self._clear_attack_state()
         self._verify_approach_retried = False
         self._verify_deadline = None
@@ -1600,7 +1567,6 @@ class FarmbotFSM:
 
                 if is_kill:
                     self.kills += 1
-                    self._approach_escape_count = 0
                     self._consecutive_losses = 0
                     self.combat.on_kill(now)
                     post_delay = float(self.config.combat.loot_post_kill_delay_sec)
@@ -1997,7 +1963,8 @@ class FarmbotFSM:
                 self.add_blacklist(self._pending_target.click_point, now)
             self._deselect(frame_size, hud=hud)
             # Clear any obstacle in front before starting a new search sweep.
-            escape_dir = self._perform_obstacle_escape(now, strafe=False)
+            self.navigator.stop_movement()
+            escape_dir = self.navigator.escape_obstacle(now)
             self._clear_attack_state()
             self._stuck_retries = 0
             self._mark_route_detour()
