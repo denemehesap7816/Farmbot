@@ -706,18 +706,18 @@ class HybridMetinDetector:
             )
         return merged
 
-    def _fuse_plates_with_glows(self, detections: list[Detection]) -> list[Detection]:
-        """Pair accepted ocr_plate detections with accepted glow stones directly below them."""
+    def _fuse_plates_with_bodies(self, detections: list[Detection]) -> list[Detection]:
+        """Use the body click point when a stone and its nameplate line up."""
         plate_indices = [
             i for i, d in enumerate(detections) if d.source == "ocr_plate" and d.accepted
         ]
-        glow_indices = [
-            i for i, d in enumerate(detections) if d.source == "glow" and d.accepted
+        body_indices = [
+            i for i, d in enumerate(detections) if d.source in ("glow", "yolo") and d.accepted
         ]
-        if not plate_indices or not glow_indices:
+        if not plate_indices or not body_indices:
             return detections
 
-        used_glows: set[int] = set()
+        used_bodies: set[int] = set()
         replacements: dict[int, Detection] = {}
         for p_idx in plate_indices:
             plate = detections[p_idx]
@@ -726,13 +726,14 @@ class HybridMetinDetector:
             plate_cx = (px1 + px2) / 2.0
             best_g_idx: int | None = None
             best_dist = float("inf")
-            for g_idx in glow_indices:
-                if g_idx in used_glows:
+            for g_idx in body_indices:
+                if g_idx in used_bodies:
                     continue
                 glow = detections[g_idx]
                 gx1, gy1, gx2, gy2 = glow.box
                 glow_cx = (gx1 + gx2) / 2.0
-                if abs(plate_cx - glow_cx) > max(70, plate_w):
+                max_offset = max(24, plate_w * 0.45) if glow.source == "yolo" else max(70, plate_w)
+                if abs(plate_cx - glow_cx) > max_offset:
                     continue
                 if not (0 <= (gy1 - py1) <= 180):
                     continue
@@ -743,7 +744,7 @@ class HybridMetinDetector:
                     best_dist = dist
                     best_g_idx = g_idx
             if best_g_idx is not None:
-                used_glows.add(best_g_idx)
+                used_bodies.add(best_g_idx)
                 glow = detections[best_g_idx]
                 gx1, gy1, gx2, gy2 = glow.box
                 replacements[p_idx] = Detection(
@@ -759,11 +760,11 @@ class HybridMetinDetector:
                     reject_reason=None,
                 )
 
-        if not used_glows:
+        if not used_bodies:
             return detections
         out: list[Detection] = []
         for idx, det in enumerate(detections):
-            if idx in used_glows:
+            if idx in used_bodies:
                 continue
             out.append(replacements.get(idx, det))
         return out
@@ -922,11 +923,10 @@ class HybridMetinDetector:
                 candidates.append(det)
 
             # 3. Tertiary: optional YOLO (Metin weights only in Metin mode)
-            yolo_exclusions = list(exclusions)
-            if pbox is not None:
-                yolo_exclusions.append(pbox)
             for det in self.yolo.detect(frame_bgr):
-                if any(_boxes_overlap(det.box, ex) for ex in yolo_exclusions):
+                if any(_boxes_overlap(det.box, ex) for ex in exclusions):
+                    continue
+                if pbox is not None and _point_in_any_box(det.click_point, (pbox,)):
                     continue
                 yx = max(safe_x1, min(safe_right, int(det.click_point[0])))
                 yy = max(safe_y1, min(safe_bottom, int(det.click_point[1])))
@@ -950,8 +950,7 @@ class HybridMetinDetector:
                     )
                 candidates.append(det)
 
-        # 3b. Spatial ocr_plate <-> glow fusion (nameplate label + stone-body click point)
-        candidates = self._fuse_plates_with_glows(candidates)
+        candidates = self._fuse_plates_with_bodies(candidates)
 
         # 4. Merge overlapping detections (IoU >= 0.45)
         merged = self._merge_detections(candidates)
